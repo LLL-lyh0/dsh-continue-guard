@@ -173,6 +173,16 @@ autosave: dsh-continue-guard · 2026-12-08T08:00:00.000Z
 
 所以一键加入/移出放在**设置 → 工作快照**里，读的是侧栏渲染的同一份 `$DSH_HOME/storages/workspace.json`——列表与你左侧看到的一致，只是入口换了地方。
 
+### 8. 提交前会先说一声，你可以让它延后
+
+判定「该提交了」之后，插件不立刻写盘，先在输入框旁弹一张卡片：**哪个项目、动了几个文件、多少行**，两个按钮「延后」「立即提交」。
+
+**不操作就照常提交**——这是通知，不是审批。窗口默认 10 秒（`noticeSeconds`，0 关掉）。让快照依赖用户点确认，等于人不在电脑前就永远不存。
+
+**延后**做三件事：取消这一次、把下一次推后一个间隔、把「已等多久」也重新计时。最后这条是必需的——否则等满 `maxDeferMinutes` 的强制提交会立刻把它顶回来，按钮看起来就是坏的。
+
+实现上是**两阶段**：判定结果写进仓库的 `hold`（含 `expiresAt`），下一轮 tick 若已过期就提交。所以它不阻塞 tick、不占仓库锁，面板关着也照常提交。顺带修掉一个同类缺陷：从未提交过的仓库重算截止时间时总答「就是现在」，那样推送 `nextDueAt` 会被下一轮覆盖——延后在这种仓库上原本是个空操作，现在用独立的 `postponedUntil` 记录。
+
 
 
 ```bash
@@ -241,14 +251,14 @@ dsh plugin add link:./dsh-continue-guard
 
 ## 验证
 
-五道门禁，全部离线可跑，`npm test` 一次跑完（272 项）：
+五道门禁，全部离线可跑，`npm test` 一次跑完（285 项）：
 
 ```bash
 node scripts/verify-host.mjs        # 89 项决策规则 + 启动恢复 + 网络监测（虚拟时钟 + 假 agent）
-node scripts/verify-client.mjs      # 30 项按钮状态机 + 一键交接（VM + React 桩 + 假宿主）
+node scripts/verify-client.mjs      # 35 项按钮状态机 + 一键交接 + 提交提示（VM + React 桩 + 假宿主）
 node scripts/verify-bundle.mjs      # 32 项静态接线检查
-node scripts/verify-mount.mjs       # 43 项挂载与端到端投递（假 ctx + 真路由 + 假网络 + 启动恢复）
-node scripts/verify-autocommit.mjs  # 78 项快照：仓库锁 + 两道门 + 间隔 + 提交信息 + 工作区列表
+node scripts/verify-mount.mjs       # 44 项挂载与端到端投递（假 ctx + 真路由 + 假网络 + 启动恢复）
+node scripts/verify-autocommit.mjs  # 85 项快照：仓库锁 + 两道门 + 间隔 + 提交信息 + 提示窗 + 工作区列表
 ```
 
 外带一道 meta 门禁（`node scripts/check-readme-counts.mjs`，也在 `npm test` 里）：它把上面四个脚本真跑一遍，解析各自实际执行的项数，和本节引用的数字逐个比对，**对不上就转红**。加它是因为这些数字原来是手写的，已经悄悄漂过一次（写着 89、实际 100）——需要人记得更新的数字迟早是错的，而错掉的数字会让整段验证说明看起来像套话，于是真门禁也会被一起忽略。

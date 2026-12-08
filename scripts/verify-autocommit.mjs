@@ -653,7 +653,16 @@ function engineFor(home, extra = {}) {
 }
 
 function storeWith(home, repos, extra = {}) {
-  const store = { ...emptyStore(), enabled: true, ...extra, repos: repos.map((repo) => ({ name: 'r', ...repo })) };
+  const store = {
+    ...emptyStore(),
+    enabled: true,
+    ...extra,
+    // These tests are about the GATES. The notice window would hold every commit
+    // for one pass and every assertion below would be testing the notice instead,
+    // so it is off unless a test turns it back on on purpose.
+    rules: { noticeSeconds: 0, ...(extra.rules ?? {}) },
+    repos: repos.map((repo) => ({ name: 'r', ...repo })),
+  };
   const saved = saveStore(store, { DSH_HOME: home });
   if (!saved.ok) throw new Error(`seed store failed: ${saved.error}`);
 }
@@ -772,6 +781,109 @@ await check('the pending clock starts on first sight and clears after a commit',
   equal(result.results[0].action, 'committed', 'first commit');
   const after = loadStore({ DSH_HOME: home });
   equal(after.repos[0].pendingSince, 0, 'a committed batch is no longer pending');
+});
+
+// ── the notice window ───────────────────────────────────────────────────────
+//
+// A decided commit is announced first so the user can postpone it. These tests
+// pin the three things that make that safe: the commit still happens on its own,
+// postponing really cancels THIS one, and nothing about it blocks the tick loop.
+
+await check('a decided commit is announced before it is written', async () => {
+  const repo = makeRepo();
+  writeLines(repo, 'a.cs', 500, 600);
+  const before = gitIn(repo, ['rev-parse', 'HEAD']).trim();
+  const home = makeHome();
+  storeWith(home, [{ repoRoot: repo }], { rules: { noticeSeconds: 10 } });
+  const result = await engineFor(home).tick();
+  equal(result.results[0].action, 'held', `action (${JSON.stringify(result.results[0]?.action)})`);
+  equal(result.results[0].hold.files, 1, 'the notice carries the file count');
+  equal(result.results[0].hold.lines, 500, 'and the line count');
+  equal(gitIn(repo, ['rev-parse', 'HEAD']).trim(), before, 'nothing may be written yet');
+});
+
+await check('the notice closes on its own when nobody answers', async () => {
+  const repo = makeRepo();
+  writeLines(repo, 'a.cs', 500, 600);
+  const home = makeHome();
+  storeWith(home, [{ repoRoot: repo }], { rules: { noticeSeconds: 10 } });
+  let clock = Date.now();
+  const engine = engineFor(home, { now: () => clock });
+  const first = await engine.tick();
+  equal(first.results[0].action, 'held', 'announced first');
+
+  clock += 11_000; // past the window
+  const second = await engine.tick();
+  equal(second.results[0].action, 'committed', `second pass (${JSON.stringify(second.results[0])})`);
+  assert(gitIn(repo, ['log', '--oneline']).trim() !== '', 'the commit may not be lost to a closed popup');
+});
+
+await check('postponing cancels this commit and restarts its clock', async () => {
+  const repo = makeRepo();
+  writeLines(repo, 'a.cs', 500, 600);
+  const home = makeHome();
+  storeWith(home, [{ repoRoot: repo }], { rules: { noticeSeconds: 10 } });
+  let clock = Date.now();
+  const engine = engineFor(home, { now: () => clock });
+  await engine.tick();
+  const before = gitIn(repo, ['rev-parse', 'HEAD']).trim();
+
+  const answer = await engine.holdAction(repo, 'postpone');
+  equal(answer.ok, true, JSON.stringify(answer));
+  const status = await engine.status();
+  equal(status.repos[0].hold, null, 'the hold must be gone, or the popup would keep showing');
+
+  // Even after the original window would have closed, nothing is written: the
+  // restart also resets the deferral ceiling, or postponing would be overridden
+  // on the very next pass and the button would look broken.
+  clock += 11_000;
+  const after = await engine.tick();
+  equal(after.results[0].action, 'skip', `after postpone (${JSON.stringify(after.results[0]?.reason)})`);
+  equal(gitIn(repo, ['rev-parse', 'HEAD']).trim(), before, 'a postponed commit must not be written');
+});
+
+await check('answering a notice that already fired is harmless', async () => {
+  const repo = makeRepo();
+  writeLines(repo, 'a.cs', 500, 600);
+  const home = makeHome();
+  storeWith(home, [{ repoRoot: repo }], { rules: { noticeSeconds: 10 } });
+  const engine = engineFor(home);
+  // No tick at all: nothing is pending. A stale popup in another tab must not error.
+  const answer = await engine.holdAction(repo, 'postpone');
+  equal(answer.ok, true, 'idempotent, not an error');
+  equal(answer.value?.pending, false, 'nothing was pending');
+});
+
+await check('an unknown notice action is refused', async () => {
+  const repo = makeRepo();
+  const home = makeHome();
+  storeWith(home, [{ repoRoot: repo }], { rules: { noticeSeconds: 10 } });
+  const answer = await engineFor(home).holdAction(repo, 'whatever');
+  equal(answer.ok, false, 'must not silently do something');
+});
+
+await check('a manual commit skips the notice', async () => {
+  // "立即提交" on the popup, and the panel's own button: the user already said yes.
+  const repo = makeRepo();
+  writeLines(repo, 'a.cs', 500, 600);
+  const home = makeHome();
+  storeWith(home, [{ repoRoot: repo }], { rules: { noticeSeconds: 10 } });
+  const result = await engineFor(home).commitNow(repo);
+  equal(result.action, 'committed', `action (${JSON.stringify(result)})`);
+});
+
+await check('a clean tree never leaves a hold behind', async () => {
+  const repo = makeRepo();
+  const home = makeHome();
+  storeWith(home, [{ repoRoot: repo }], { rules: { noticeSeconds: 10 }, repos: [] });
+  storeWith(home, [{ repoRoot: repo, hold: { at: 1, expiresAt: 9_999_999_999_999 } }], {
+    rules: { noticeSeconds: 10 },
+  });
+  const engine = engineFor(home);
+  const result = await engine.tick();
+  equal(result.results[0].reason, 'no-changes', 'nothing to commit');
+  const status = await engine.status();
+  equal(status.repos[0].hold, null, 'a hold against an empty tree must be dropped');
 });
 
 await check('a daemon-owned repository is skipped and left untouched', async () => {

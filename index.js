@@ -2586,6 +2586,15 @@ export function apply(ctx, config) {
       const status = await autocommit.status();
       return { ok: true, value: { ...catalog, selection: status.model } };
     },
+    async commitHold(body) {
+      // The popup's two answers. `postpone` cancels this one commit and restarts its
+      // clock; `commit` writes it immediately. Both are answered by the engine, which
+      // owns the hold, so the panel never has to reason about commit state itself.
+      const repoRoot = typeof body?.repoRoot === 'string' ? body.repoRoot.trim() : '';
+      const action = typeof body?.action === 'string' ? body.action.trim() : '';
+      if (repoRoot === '') return { ok: false, error: 'repoRoot required' };
+      return autocommit.holdAction(repoRoot, action);
+    },
     async handoff(body) {
       // Which workspace does this session belong to? The client needs the id to call
       // `uiWorkspace.startSession(workspaceId, { prompt })`, and the id only exists in

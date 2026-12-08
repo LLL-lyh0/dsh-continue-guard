@@ -188,6 +188,9 @@ function load({ hostValue, fetchImpl, online = true, lang = 'zh-CN' }) {
 function inspect(tree) {
   let button = null;
   let handoffButton = null;
+  let noticePostpone = null;
+  let noticeCommit = null;
+  let notice = null;
   const buttons = [];
   const texts = [];
   const walk = (node) => {
@@ -195,21 +198,24 @@ function inspect(tree) {
     if (Array.isArray(node)) { node.forEach(walk); return; }
     if (typeof node === 'string' || typeof node === 'number') { texts.push(String(node)); return; }
     if (typeof node !== 'object') return;
-    if (node.type === 'button') {
-      // The dock renders two actions now. Identify them by their declared action
+    if (node.type === 'button') {      // The dock renders two actions now. Identify them by their declared action
       // rather than by document order: "last button" silently became the handoff
       // button the moment it was added, and three tests started clicking the wrong
       // one while still passing their own weaker assertions.
       const action = node.props?.['data-dsh-continue-guard-action'];
-      buttons.push({ action, node });
+      const noticeAction = node.props?.['data-dsh-continue-guard-notice-action'];
+      buttons.push({ action, noticeAction, node });
       if (action === 'resume') button = node;
       if (action === 'handoff') handoffButton = node;
+      if (noticeAction === 'postpone') noticePostpone = node;
+      if (noticeAction === 'commit') noticeCommit = node;
     }
+    if (node.props?.['data-dsh-continue-guard-notice'] !== undefined) notice = node;
     (node.children ?? []).forEach(walk);
     // Function components (glyphs) only matter for their side effects, not text.
   };
   walk(tree);
-  return { button, handoffButton, buttons, text: texts.join('').trim(), texts };
+  return { button, handoffButton, noticePostpone, noticeCommit, notice, buttons, text: texts.join('').trim(), texts };
 }
 
 /**
@@ -712,6 +718,90 @@ await check('a session with no workspace still hands off through the shell defau
   await settle();
   assert.equal(workspace.calls.length, 1, 'startSession must still be called');
   assert.equal(workspace.calls[0].workspaceId, undefined, 'no workspace means let the shell decide');
+});
+
+// ── the commit notice ───────────────────────────────────────────────────────
+//
+// The host announces a commit a few seconds before writing it. The card is the
+// only chance to stop it, and "do nothing" is a valid answer — so what matters
+// here is that the card shows the right numbers and that both answers reach the
+// host with the repository they belong to.
+
+const HOLD = {
+  at: 1_700_000_000_000,
+  expiresAt: 1_700_000_010_000,
+  secondsLeft: 8,
+  files: 7,
+  lines: 320,
+  added: 300,
+  deleted: 20,
+  forced: false,
+};
+
+/** Route the fetch stub by URL: /state for the pill, /repos for the notice. */
+function dockFetch({ hold = null, onHold } = {}) {
+  return async (url, init) => {
+    const target = String(url);
+    if (target.includes('/commitHold')) {
+      if (onHold !== undefined) onHold(JSON.parse(init?.body ?? '{}'));
+      return { ok: true, status: 200, json: async () => ({ ok: true, value: { action: 'postpone', pending: false } }) };
+    }
+    if (target.endsWith('/repos')) {
+      return {
+        ok: true, status: 200,
+        json: async () => ({
+          ok: true,
+          value: { enabled: true, repos: hold === null ? [] : [{ repoRoot: 'E:\\First', name: 'First', hold }] },
+        }),
+      };
+    }
+    return { ok: true, status: 200, json: async () => ({ ok: true, value: IDLE }) };
+  };
+}
+
+await check('a pending commit shows a notice with its numbers', async () => {
+  const { rendered } = await render(IDLE, { fetchImpl: dockFetch({ hold: HOLD }) });
+  assert.ok(rendered.notice !== null, 'no notice rendered for a pending commit');
+  assert.ok(rendered.text.includes('即将提交'), `title missing: ${rendered.text}`);
+  assert.ok(rendered.text.includes('First'), `project missing: ${rendered.text}`);
+  assert.ok(rendered.text.includes('7'), `file count missing: ${rendered.text}`);
+  assert.ok(rendered.text.includes('+300/-20'), `line counts missing: ${rendered.text}`);
+});
+
+await check('no pending commit means no notice', async () => {
+  const { rendered } = await render(IDLE, { fetchImpl: dockFetch({ hold: null }) });
+  assert.equal(rendered.notice, null, 'the card must not linger after the commit');
+});
+
+await check('the postpone button tells the host which repository', async () => {
+  const seen = [];
+  const { rendered } = await render(IDLE, { fetchImpl: dockFetch({ hold: HOLD, onHold: (body) => seen.push(body) }) });
+  await rendered.noticePostpone.props.onClick();
+  await settle();
+  assert.equal(seen.length, 1, 'exactly one request');
+  assert.equal(seen[0].repoRoot, 'E:\\First', 'the repository the notice is about');
+  assert.equal(seen[0].action, 'postpone', 'the postpone verb');
+});
+
+await check('the notice also offers to commit now', async () => {
+  const seen = [];
+  const { rendered } = await render(IDLE, { fetchImpl: dockFetch({ hold: HOLD, onHold: (body) => seen.push(body) }) });
+  await rendered.noticeCommit.props.onClick();
+  await settle();
+  assert.equal(seen[0].action, 'commit', 'the immediate verb');
+});
+
+await check('a failing status does not break the pill', async () => {
+  // The notice is best effort. A host that is restarting must not take the
+  // continue button down with it.
+  const { rendered } = await render(IDLE, {
+    fetchImpl: async (url) => {
+      if (String(url).endsWith('/repos')) throw new Error('ECONNREFUSED');
+      return { ok: true, status: 200, json: async () => ({ ok: true, value: IDLE }) };
+    },
+  });
+  assert.equal(rendered.notice, null, 'no card');
+  assert.ok(rendered.button !== undefined, 'the pill must still be there');
 });
 
 console.log(`\n${failures.length === 0 ? 'All' : `${failures.length} FAILED,`} ${passed} client checks ${failures.length === 0 ? 'passed' : ''}.\n`);

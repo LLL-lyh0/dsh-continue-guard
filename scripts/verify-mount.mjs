@@ -999,6 +999,18 @@ await check('a host that refuses the wake at boot is retried until the session c
     assert.match(String(res.payload.error), /sessionId/);
   });
 
+  await check('answering a commit notice reaches the engine', async () => {
+    // The popup's two answers. An unknown repository must be refused with a
+    // message the panel can show, not answered with a silent success.
+    const missing = await request(state, '/commitHold', { method: 'POST', body: { repoRoot: 'E:\\nope', action: 'postpone' } });
+    assert.equal(missing.statusCode, 200, `status ${missing.statusCode}`);
+    assert.equal(missing.payload.ok, false, JSON.stringify(missing.payload));
+
+    const blank = await request(state, '/commitHold', { method: 'POST', body: {} });
+    assert.equal(blank.payload.ok, false, 'a request without a repository must be refused');
+    assert.match(String(blank.payload.error), /repoRoot/);
+  });
+
   await check('an unknown autocommit route is a 404, not a silent success', async () => {
     const res = await request(state, '/reposNope');
     assert.equal(res.statusCode, 404, `status ${res.statusCode}`);

@@ -140,6 +140,15 @@ window.__ModuleLoader__.load({
         handoffFailed: '交接失败',
         handoffNoService: '这个界面拿不到会话服务，交接用不了',
         handoffTip: '在同项目里新建一个会话，并把「交接（原会话 id）」预填进输入框',
+        noticeTitle: '即将提交',
+        noticeFiles: '个文件',
+        noticeLines: '行',
+        noticePostpone: '延后',
+        noticeCommit: '立即提交',
+        noticeHint: '不操作就会照常提交',
+        noticeForced: '静默期已到上限',
+        noticeSeconds: '提交前提示（秒）',
+        noticeHint2: '判定要提交后，先弹提示让你有机会延后。0 = 不提示，直接提交。不操作仍会照常提交。',
       },
       en: {
         resume: 'Continue',
@@ -161,6 +170,15 @@ window.__ModuleLoader__.load({
         handoffFailed: 'Handoff failed',
         handoffNoService: 'The session service is unavailable here, so handoff cannot run',
         handoffTip: 'Open a new session in the same workspace and prefill「交接（session id）」',
+        noticeTitle: 'Committing soon',
+        noticeFiles: 'files',
+        noticeLines: 'lines',
+        noticePostpone: 'Later',
+        noticeCommit: 'Commit now',
+        noticeHint: 'it commits on its own if you do nothing',
+        noticeForced: 'quiet period capped',
+        noticeSeconds: 'Notice before committing (seconds)',
+        noticeHint2: 'Once a commit is decided, show it first so it can be postponed. 0 disables it; doing nothing still commits.',
       },
     };
 
@@ -371,6 +389,50 @@ window.__ModuleLoader__.load({
        * text, and a box the user already typed into is left alone. Overwriting a
        * half-written message to satisfy a prefill would be the wrong trade.
        */
+      /**
+       * The commit notice.       *
+       * The host decides; this only asks. A snapshot is announced for a few seconds
+       * before it is written, and the popup is the chance to stop it — doing nothing
+       * still commits, which is why the card says so instead of pretending to need
+       * an answer. Polling (not the settings page's snapshot) is deliberate: the
+       * notice has to appear while the user is in a conversation, not only while the
+       * settings page happens to be open.
+       */
+      const [notice, setNotice] = React.useState(null);
+      const [noticeBusy, setNoticeBusy] = React.useState('');
+      React.useEffect(() => {
+        let alive = true;
+        const poll = async () => {
+          try {
+            const response = await fetch(SNAP_API.status, {
+              method: 'GET', cache: 'no-store', headers: { accept: 'application/json' },
+            });
+            const payload = await response.json();
+            if (!alive || payload?.ok !== true) return;
+            const rows = Array.isArray(payload.value?.repos) ? payload.value.repos : [];
+            setNotice(rows.find((row) => row?.hold !== null && row?.hold !== undefined) ?? null);
+          } catch {
+            // Best effort: a notice that fails to load must never disturb the pill.
+          }
+        };
+        void poll();
+        // Faster than the host's beat: the window is seconds long, so a slow poll
+        // would show the card after the commit had already happened.
+        const timer = setInterval(poll, 4000);
+        return () => { alive = false; clearInterval(timer); };
+      }, []);
+      const answerNotice = async (row, action) => {
+        if (noticeBusy !== '') return;
+        setNoticeBusy(action);
+        try {
+          await snapFetch(SNAP_API.commitHold, { repoRoot: row.repoRoot, action });
+          setNotice(null);
+        } catch {
+          // Leave the card up; the next poll will correct it either way.
+        } finally {
+          setNoticeBusy('');
+        }
+      };
       const [handoffBusy, setHandoffBusy] = React.useState('');
       const handoffBusyRef = React.useRef(false);
       const onHandoff = async () => {
@@ -530,6 +592,50 @@ window.__ModuleLoader__.load({
           h('span', null, handoffBusy === 'handoff' ? t.handoffBusy : t.handoff),
         ),
         h('span', { style: HIDDEN, role: 'status', 'aria-live': 'polite' }, flash),
+        notice === null ? null : h('div', {
+          // Positioned rather than laid out: the notice has to float above whatever
+          // the composer is doing, and the dock is an inline row.
+          'data-dsh-continue-guard-notice': 'commit',
+          style: {
+            position: 'fixed',
+            right: '18px',
+            bottom: '96px',
+            zIndex: 60,
+            width: '300px',
+            padding: '12px 14px',
+            borderRadius: '10px',
+            border: '0.5px solid var(--dsw-alias-border-l2,#4a4a4a)',
+            background: 'var(--dsw-alias-bg-l2,#242424)',
+            boxShadow: '0 8px 28px rgba(0,0,0,.35)',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: '6px',
+          },
+        },
+          h('div', { style: { fontWeight: 600, fontSize: '13px' } }, t.noticeTitle),
+          h('div', { style: { fontSize: '12px', wordBreak: 'break-all' } },
+            notice.name || notice.repoRoot),
+          h('div', { style: S.meta },
+            `${notice.hold.files} ${t.noticeFiles} · +${notice.hold.added}/-${notice.hold.deleted} · ${notice.hold.lines} ${t.noticeLines}`,
+            notice.hold.forced ? ` · ${t.noticeForced}` : ''),
+          h('div', { style: S.meta }, t.noticeHint),
+          h('div', { style: { display: 'flex', gap: '8px', marginTop: '2px' } },
+            h('button', {
+              type: 'button',
+              'data-dsh-continue-guard-notice-action': 'postpone',
+              disabled: noticeBusy !== '',
+              style: S.btn,
+              onClick: () => answerNotice(notice, 'postpone'),
+            }, t.noticePostpone),
+            h('button', {
+              type: 'button',
+              'data-dsh-continue-guard-notice-action': 'commit',
+              disabled: noticeBusy !== '',
+              style: S.btn,
+              onClick: () => answerNotice(notice, 'commit'),
+            }, t.noticeCommit),
+          ),
+        ),
       );
     }
 
@@ -553,6 +659,7 @@ window.__ModuleLoader__.load({
       settings: 'api/dsh-continue-guard/settings',
       models: 'api/dsh-continue-guard/models',
       workspaces: 'api/dsh-continue-guard/workspaces',
+      commitHold: 'api/dsh-continue-guard/commitHold',
     };
 
     const SNAP_COPY = {
@@ -961,6 +1068,8 @@ window.__ModuleLoader__.load({
             (value) => save({ rules: { writeQuietSeconds: value } })),
           numberRow(t.maxDefer, t.maxDeferHint, rules.maxDeferMinutes ?? 15, 0, 1440,
             (value) => save({ rules: { maxDeferMinutes: value } })),
+          numberRow(t.noticeSeconds, t.noticeHint2, rules.noticeSeconds ?? 10, 0, 600,
+            (value) => save({ rules: { noticeSeconds: value } })),
         ),
 
         // ── rhythm ──
