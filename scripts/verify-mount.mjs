@@ -91,6 +91,15 @@ function makeHarness() {
     resumeCalls: [],
     resumeArity: [],
     woken: [],
+    /**
+     * How many `resume` calls must fail before one succeeds.
+     *
+     * The real facade is reachable long before the host has finished wiring its
+     * own services: measured on this machine, `agents.resume` threw at mount time,
+     * the startup scan recorded the failure and nothing ever asked again. A fake
+     * that only ever succeeds cannot reproduce the reported symptom.
+     */
+    failResume: 0,
   };
 
   const pluginContext = {
@@ -144,6 +153,10 @@ function makeHarness() {
             // The real service publishes an agent for the otherwise dormant
             // session; without that, nothing downstream can deliver the resume.
             if (state.agents.some((agent) => agent.session?.id === options.resumeSessionId)) return undefined;
+            if (state.failResume > 0) {
+              state.failResume -= 1;
+              throw new Error(`session persistence for ${options.resumeSessionId} is not configured yet`);
+            }
             const agent = makeAgent(options.resumeSessionId);
             state.agents.push(agent);
             state.woken.push(options.resumeSessionId);
@@ -165,6 +178,21 @@ function makeHarness() {
         effect: pluginContext.effect,
         on: pluginContext.on,
         logger: pluginContext.logger,
+        /**
+         * The preset registry the real host exposes as `agentPresets`.
+         *
+         * Waking a session before the profile's preset rows are mounted builds an
+         * agent whose tool layer is empty and never rebuilt — every tool call in
+         * that session then answers `unknown tool` (2026-12-05). So the scan asks
+         * this service before it wakes anything; a fake without it would make the
+         * gate look like it never runs.
+         */
+        get(name) {
+          if (name === 'agentPresets') {
+            return { list: async () => [{ id: 'work', name: '工作模式', broken: null }] };
+          }
+          return undefined;
+        },
       };
       fn(scope);
     },
@@ -498,6 +526,32 @@ await check('an interruption auto-resumes once the probe passes', async () => {
   assert.equal(agent.followups.length, 0, 'must not resume before the link is proven up');
 });
 
+await check('a leaked tool-markup answer is observed as an interruption through the session/event hook', async () => {
+  // End-to-end through the REAL listener: a garbage model's answer that dumped
+  // `<arg_key>…</arg_value></tool_call>` into prose must be recorded as a failed
+  // turn (reason includes tool-leak), not cleared as a normal assistant message.
+  const { pluginContext, state } = makeHarness();
+  state.agents.push(makeAgent('sess-leak'));
+  apply(pluginContext, {});
+
+  const emit = state.listeners.get('session/event') ?? [];
+  assert.ok(emit.length > 0, 'the plugin registered no session/event listener');
+  const event = {
+    type: 'assistant/message',
+    seq: 10,
+    data: {
+      message: { role: 'assistant', content: [{ type: 'text', text: '<arg_key>description</arg_key><arg_value>压缩恢复桥执行与任务注册三段历史</arg_value></tool_call>' }] },
+      stream: [{ chunk: { type: 'finish', reason: { kind: 'stop' } } }],
+    },
+  };
+  for (const fn of emit) fn({ id: 'sess-leak' }, event);
+  await settleDeep();
+
+  const res = await request(state, '/state', { search: '?sessionId=sess-leak' });
+  assert.equal(res.payload.value.stopped, true, `leak not recorded: ${JSON.stringify(res.payload.value)}`);
+  assert.ok(String(res.payload.value.reason).includes('tool-leak'), `reason was ${res.payload.value.reason}`);
+});
+
 await check('the sweep is armed on a timer', async () => {
   const { pluginContext, state } = makeHarness();
   apply(pluginContext, {});
@@ -644,6 +698,55 @@ await check('a completed turn overrides a blocked probe and lets the session con
   assert.equal(agent.followups.length, 1, 'and the waiting session actually continues');
 });
 
+await check('an error the monitor measured as a dead link is resumed without the opt-in', async () => {
+  // The reported case: WiFi drops, the request fails, and what lands in the log is
+  // not transport text but "Provider finish_reason: error" — a plain `error`, which
+  // default policy refuses (`autoResumeOnError: false`). The standing monitor
+  // measured the link down moments earlier, and that measurement outranks the
+  // error's own wording. Asserted through the real listener and the real routes,
+  // because the correlation is exactly the kind of thing that stays green when it
+  // is re-derived by hand in the test instead of exercised.
+  const { pluginContext, state } = makeHarness();
+  const agent = makeAgent('sess-err');
+  state.agents.push(agent);
+  apply(pluginContext, {
+    resumeDelayMs: 40,
+    minResumeDelayMs: 30,
+    probeUrls: ['https://wire.test/'],
+    probeTimeoutMs: 100,
+  });
+  await settleDeep();
+  const emit = state.listeners.get('session/event') ?? [];
+  const failure = (seq) => ({ type: 'turn/end', seq, data: { reason: { kind: 'error', error: { code: 'PI_AI_ERROR', message: 'Provider finish_reason: error' } } } });
+
+  // With the link measured UP, the same error stays a plain `error` and is refused.
+  for (const fn of emit) fn({ id: 'sess-err' }, failure(1));
+  await settleDeep();
+  const plain = await request(state, '/state', { search: '?sessionId=sess-err' });
+  assert.equal(plain.payload.value.reason, 'error', 'no measurement, no reclassification');
+  assert.equal(plain.payload.value.autoAllowed, false, 'and default policy refuses it');
+
+  // Now the link really goes down, and the monitor measures it.
+  wire.up = false;
+  const down = await request(state, '/probe', { method: 'POST', body: {} });
+  assert.equal(down.payload.value.reachable, false);
+  // A run of the same failure arrives while the link is measurably dead.
+  for (const fn of emit) fn({ id: 'sess-err' }, failure(2));
+  await settleDeep();
+  const classified = await request(state, '/state', { search: '?sessionId=sess-err' });
+  assert.equal(classified.payload.value.reason, 'network.stream',
+    'the monitor\'s own measurement reclassifies the ambiguous error');
+  assert.equal(classified.payload.value.autoAllowed, true, 'so it no longer needs the opt-in');
+  assert.equal(agent.followups.length, 0, 'but nothing is sent while the link is still dead');
+
+  // The link comes back: the heartbeat measures it and the session continues.
+  wire.up = true;
+  await request(state, '/probe', { method: 'POST', body: {} });
+  await new Promise((resolve) => setTimeout(resolve, 250));
+  assert.equal(agent.followups.length, 1, 'the reconnect resumes it automatically');
+  assert.match(String(agent.followups[0]?.content?.[0]?.text ?? agent.followups[0]), /继续/);
+});
+
 // ── startup recovery: the crash path goes through the real service ──────────
 // This section exists because the bug it pins shipped green through EVERY other
 // gate. The rules were right, the wiring was right, the fake was wrong: it stood
@@ -733,6 +836,175 @@ await check('the session woken at startup is actually resumed, not merely reopen
     assert.match(body, /继续/, `the resume text is missing: ${body}`);
   });
 });
+
+await check('a host that refuses the wake at boot is retried until the session comes back', async () => {
+  // The reported symptom, reproduced: on this machine `agents.resume` threw at
+  // mount time (the host had not finished wiring session persistence), the scan
+  // recorded the failure, and NOTHING ever asked again — an episode with no agent
+  // produces no events, so every gate in the scheduler stays correct and unused.
+  await withCrashedHome('session-crashed-3', async () => {
+    // The link is still down during the boot, on purpose: that keeps the standing
+    // monitor from rescuing the retry, so the calls counted below can only come
+    // from the scan's own retry path. With the wire up, the monitor's null→true
+    // edge would reopen the session too and the two triggers would be
+    // indistinguishable — a mutation of one of them would look unobservable.
+    wire.up = false;
+    const { pluginContext, state } = makeHarness();
+    // Two refusals: seeding the episode already goes through `evaluate`, which
+    // asks `revive` to reopen a session nothing is driving, and then the scan asks
+    // itself. After that the plugin must fall back to spaced retries instead of
+    // hammering a host that is still booting.
+    state.failResume = 2;
+    apply(pluginContext, {
+      resumeDelayMs: 40,
+      minResumeDelayMs: 30,
+      retryBackoffMs: 60,
+      retryBackoffMaxMs: 60,
+      probeUrls: ['https://wire.test/'],
+    });
+    await settleDeep();
+    await settleDeep();
+
+    assert.deepEqual(state.woken, [], 'the wake must not have succeeded while the host is still booting');
+    assert.equal(state.resumeCalls.length, 2,
+      `the scan must ask during seeding and once more for the wake, then wait (calls ${state.resumeCalls.length})`);
+    const listed = await request(state, '/list');
+    const startup = listed.payload.value.startup;
+    assert.equal(startup.done, true, 'the scan must publish what it did — no plugin log is persisted here');
+    assert.equal(startup.items.length, 1);
+    assert.match(String(startup.items[0].error), /not configured yet/,
+      'the refusal must be recorded verbatim, not summarised away');
+
+    // A later trigger (here the probe route, which sweeps) must reopen it.
+    wire.up = true;
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    await request(state, '/probe', { method: 'POST', body: {} });
+    await settleDeep();
+    await settleDeep();
+    assert.deepEqual(state.woken, ['session-crashed-3'],
+      `the retry must reopen the session; woke ${JSON.stringify(state.woken)}`);
+
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    const agent = state.agents.find((candidate) => candidate.session?.id === 'session-crashed-3');
+    assert.ok(agent !== undefined, 'the retry must publish an agent');
+    assert.equal(agent.followups.length, 1,
+      `and the session must actually be resumed, not merely reopened (got ${agent.followups.length})`);
+  });
+});
+
+// ── the autocommit surface ──────────────────────────────────────────────────
+//
+// The git half registers on the SAME plugin context as the pill, so a profile
+// with no loop driver still gets a working panel. Every route is exercised
+// through the real dispatcher, not by importing the handler: the shape of
+// `(body, query)` is exactly what shipped broken before.
+{
+  const { pluginContext, state } = makeHarnessWithoutAgents();
+  apply(pluginContext, {});
+
+  await check('the autocommit routes exist without a loop driver', async () => {
+    const res = await request(state, '/repos');
+    assert.equal(res.statusCode, 200, `status ${res.statusCode}`);
+    assert.equal(res.payload.ok, true, JSON.stringify(res.payload));
+    assert.ok(Array.isArray(res.payload.value.repos), 'repos must be a list');
+    assert.equal(res.payload.value.enabled, false, 'a fresh store must ship disabled');
+  });
+
+  await check('settings GET reports the switches and the gates in force', async () => {
+    const res = await request(state, '/settings');
+    assert.equal(res.statusCode, 200, `status ${res.statusCode}`);
+    assert.equal(res.payload.ok, true, JSON.stringify(res.payload));
+    const value = res.payload.value;
+    assert.equal(value.enabled, false, 'enabled');
+    assert.equal(value.rules.minChangedLines, 100, `line gate default (${value.rules.minChangedLines})`);
+    assert.equal(value.rules.writeQuietSeconds, 90, `quiet period default (${value.rules.writeQuietSeconds})`);
+    assert.equal(value.messageLlm, true, 'the model may rewrite by default');
+  });
+
+  await check('settings POST turns the feature on and clamps a hostile value', async () => {
+    const res = await request(state, '/settings', {
+      method: 'POST',
+      body: { enabled: true, rules: { minChangedLines: -20 } },
+    });
+    assert.equal(res.payload.ok, true, JSON.stringify(res.payload));
+    assert.equal(res.payload.value.enabled, true, 'enabled must stick');
+    assert.equal(res.payload.value.rules.minChangedLines, 0, 'a negative threshold must clamp to 0');
+    // Put it back so the remaining checks see a clean document.
+    await request(state, '/settings', { method: 'POST', body: { enabled: false } });
+  });
+
+  await check('reposAdd refuses a plain directory and says why', async () => {
+    const plain = mkdtempSync(join(tmpdir(), 'dsh-guard-plain-'));
+    try {
+      const res = await request(state, '/reposAdd', { method: 'POST', body: { repoRoot: plain } });
+      assert.equal(res.payload.ok, false, JSON.stringify(res.payload));
+      assert.match(String(res.payload.error), /git/i, `error should mention git: ${res.payload.error}`);
+    } finally {
+      try { rmSync(plain, { recursive: true, force: true }); } catch { /* best effort */ }
+    }
+  });
+
+  await check('commit without a repository is a message, not a crash', async () => {
+    const res = await request(state, '/commit', { method: 'POST', body: {} });
+    assert.equal(res.statusCode, 200, `status ${res.statusCode}`);
+    assert.equal(res.payload.ok, false);
+    assert.match(String(res.payload.error), /repoRoot/);
+  });
+
+  await check('a tick with the feature off commits nothing and says so', async () => {
+    const res = await request(state, '/tick', { method: 'POST', body: {} });
+    assert.equal(res.payload.ok, true, JSON.stringify(res.payload));
+    assert.equal(res.payload.value.disabled, true, 'a disabled store must short-circuit the pass');
+  });
+
+  await check('the model catalogue answers even with no llm service', async () => {
+    const res = await request(state, '/models');
+    assert.equal(res.statusCode, 200, `status ${res.statusCode}`);
+    assert.equal(res.payload.ok, true, JSON.stringify(res.payload));
+    assert.ok(Array.isArray(res.payload.value.groups), 'groups must always be a list');
+    assert.equal(res.payload.value.available, false, 'a fake context offers no catalogue');
+  });
+
+  await check('the sidebar workspace list is offered for one-click joining', async () => {
+    // The workspace row's `⋯` menu is shell-owned (no plugin seat), so the panel
+    // reads the same store the sidebar renders. On this isolated home it is empty,
+    // which must still be a clean answer rather than an error — and it must say
+    // WHICH file it read, so a wrong DSH_HOME is visible instead of silent.
+    const res = await request(state, '/workspaces');
+    assert.equal(res.statusCode, 200, `status ${res.statusCode}`);
+    assert.equal(res.payload.ok, true, JSON.stringify(res.payload));
+    assert.ok(Array.isArray(res.payload.value.workspaces), 'workspaces must be a list');
+    const source = res.payload.value.source;
+    assert.ok(source && typeof source.file === 'string' && source.file !== '',
+      `the answer must name the file it read: ${JSON.stringify(source)}`);
+  });
+
+  await check('handoff resolves the workspace for a session', async () => {
+    // The client cannot guess the workspace id — it exists only in the host's own
+    // workspace store — so this route is what makes the handoff land in the same
+    // project. An unknown session must answer a clean `null`, not an error.
+    const res = await request(state, '/handoff', {
+      method: 'POST',
+      body: { sessionId: 'session-not-in-any-workspace' },
+    });
+    assert.equal(res.statusCode, 200, `status ${res.statusCode}`);
+    assert.equal(res.payload.ok, true, JSON.stringify(res.payload));
+    assert.equal(res.payload.value.prompt, '交接（session-not-in-any-workspace）', 'the prompt text');
+    assert.equal(res.payload.value.workspace, null, 'an ungrouped session has no workspace');
+  });
+
+  await check('handoff without a session id is refused with a message', async () => {
+    const res = await request(state, '/handoff', { method: 'POST', body: {} });
+    assert.equal(res.payload.ok, false, JSON.stringify(res.payload));
+    assert.match(String(res.payload.error), /sessionId/);
+  });
+
+  await check('an unknown autocommit route is a 404, not a silent success', async () => {
+    const res = await request(state, '/reposNope');
+    assert.equal(res.statusCode, 404, `status ${res.statusCode}`);
+    assert.equal(res.payload.ok, false);
+  });
+}
 
 // ── report ──────────────────────────────────────────────────────────────────
 

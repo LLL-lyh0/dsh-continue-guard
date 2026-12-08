@@ -14,8 +14,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { zstdCompressSync } from 'node:zlib';
 import {
-  LoopResumeScheduler, SESSION_LOG_NAMES, classifyInterrupt, classifyRecovery,
-  composeResumeText, decodeZstdTail, isTransportError, listRecentSessionLogs,
+  LoopResumeScheduler, SESSION_LOG_NAMES, assistantTextOf, classifyInterrupt, classifyRecovery,
+  composeResumeText, decodeZstdTail, detectToolLeak, isTransportError, listRecentSessionLogs,
   normalizeConfig, parseLogLines, probeOnce, probeReachable, readSessionLogTail, recoverInterruptedSessions,
   resolveSessionHome, stopReasonOf,
 } from '../index.js';
@@ -86,6 +86,9 @@ function makeScheduler(overrides = {}) {
       return { ok, attempts: 1, ms: 5 };
     },
     deliver: async (_agent, text, meta) => { sent.push({ text, meta }); },
+    // Optional reopen hook: `agents.resume` in production. Absent by default so a
+    // test only gets the behaviour it asked for.
+    wake: overrides.wake,
   });
   scheduler._clock = clock;
   return { scheduler, clock, sent, probes, agent, config };
@@ -172,6 +175,78 @@ check('a normal assistant message is not an interruption', () => {
   assert.equal(classifyInterrupt(event), null);
 });
 
+check('raw tool-call markup leaked into prose is detected', () => {
+  // The exact shape the user reported from an aggregate route: a garbage model
+  // dumped `<arg_key>…</arg_value></tool_call>` into its answer instead of
+  // emitting a real tool call. Harness cleanup does NOT strip arg_key/arg_value.
+  const leaked = '<arg_key>description</arg_key><arg_value>压缩恢复桥执行与任务注册三段历史</arg_value></tool_call>';
+  assert.equal(detectToolLeak(leaked), true);
+  assert.equal(detectToolLeak('一切正常，下面是结论。'), false);
+  assert.equal(detectToolLeak(''), false);
+  assert.equal(detectToolLeak(undefined), false);
+});
+
+check('a reply that DOCUMENTS the bug is not itself a leak', () => {
+  // The trap this guard exists for: answering "what does the leak look like?"
+  // quotes the markup. Flagging that would make the plugin auto-resume a correct
+  // answer, get the same answer back, and loop — forever.
+  const inFence = [
+    '聚合路由偶尔会把工具格式当正文吐出来，形如：',
+    '```',
+    '<arg_key>description</arg_key><arg_value>压缩恢复桥</arg_value></tool_call>',
+    '```',
+    '插件检测到就会自动请模型重写。',
+  ].join('\n');
+  assert.equal(detectToolLeak(inFence), false, 'fenced markup is a quotation, not a leak');
+
+  const inCode = '它漏出的收尾标记是 `</tool_call>`，注意宿主原本不清洗这个。';
+  assert.equal(detectToolLeak(inCode), false, 'inline code is a quotation, not a leak');
+
+  const openerOnly = '模型有时会写出 <arg_key> 这样的开头，但没有收尾。';
+  assert.equal(detectToolLeak(openerOnly), false, 'prose naming an opener is not a leak');
+
+  const mostlyProse = [
+    '这次失败的原因是聚合路由把一个垃圾模型选了进来，它没有走真正的工具调用通道，',
+    '而是把参数直接铺在了回答里，用户于是看到了 </tool_call> 这种东西。',
+    '我已经把检测加到 session/event 上，命中就按坏回答补一句继续。',
+  ].join('');
+  assert.equal(detectToolLeak(mostlyProse), false, 'one stray closer in real prose is not a leak');
+});
+
+check('the detector reads assistant text from content blocks and stream deltas', () => {
+  const fromContent = {
+    type: 'assistant/message',
+    data: {
+      message: { role: 'assistant', content: [{ type: 'text', text: '前文一切正常。</tool_call>' }] },
+      stream: [{ chunk: { type: 'finish', reason: { kind: 'stop' } } }],
+    },
+  };
+  assert.ok(assistantTextOf(fromContent).includes('</tool_call>'));
+  assert.equal(classifyInterrupt(fromContent), 'upstream.tool-leak');
+
+  const fromDelta = {
+    type: 'assistant/message',
+    data: {
+      stream: [
+        { chunk: { type: 'text-delta', delta: { text: '<arg_key>description</arg_key>' } } },
+        { chunk: { type: 'finish', reason: { kind: 'stop' } } },
+      ],
+    },
+  };
+  assert.equal(classifyInterrupt(fromDelta), 'upstream.tool-leak');
+});
+
+check('a tool-markup leak is a failed turn even though the finish reason is stop', () => {
+  const event = {
+    type: 'assistant/message',
+    data: {
+      message: { role: 'assistant', content: [{ type: 'text', text: '<arg_key>x</arg_key>正文' }] },
+      stream: [{ chunk: { type: 'finish', reason: { kind: 'stop' } } }],
+    },
+  };
+  assert.equal(classifyInterrupt(event), 'upstream.tool-leak');
+});
+
 // ── transport vs refusal ────────────────────────────────────────────────────
 
 check('transport-flavoured failures are recognised', () => {
@@ -198,6 +273,13 @@ check('an auto resume names the cause', () => {
   const text = composeResumeText('network.down', '继续');
   assert.ok(text.startsWith('继续'), text);
   assert.ok(text.includes('网络'), text);
+});
+
+check('a tool-leak resume tells the model not to emit tool markup', () => {
+  const text = composeResumeText('upstream.tool-leak', '继续');
+  assert.ok(text.startsWith('继续'), text);
+  assert.ok(text.includes('格式标记'), text);
+  assert.ok(text.includes('自然语言'), text);
 });
 
 // ── the scheduler's decision rules ──────────────────────────────────────────
@@ -230,6 +312,15 @@ await checkAsync('a truncated output auto-resumes', async () => {
   await new Promise((resolve) => setImmediate(resolve));
   await fireArmed(clock, scheduler);
   assert.equal(sent.length, 1);
+});
+
+await checkAsync('a tool-markup leak auto-resumes with a corrective note', async () => {
+  const { scheduler, clock, sent } = makeScheduler();
+  scheduler.observeInterrupt('s1', 'upstream.tool-leak', { code: 'TOOL_LEAK' }, 21);
+  await new Promise((resolve) => setImmediate(resolve));
+  await fireArmed(clock, scheduler);
+  assert.equal(sent.length, 1, 'the bad answer must be followed by a clean re-answer');
+  assert.ok(String(sent[0].text).includes('格式标记'), `resume text was ${sent[0].text}`);
 });
 
 await checkAsync('a context-window overflow NEVER auto-resumes', async () => {
@@ -308,6 +399,11 @@ await checkAsync('an inbox with queued work is left alone', async () => {
 await checkAsync('the auto-resume budget caps a repeatedly failing session', async () => {
   const { scheduler, clock, sent } = makeScheduler({ config: { maxAutoResumes: 2 } });
   for (let i = 0; i < 6; i += 1) {
+    // Each failure arrives LONG after the previous send (`quickFailMs` is 30 s), so
+    // these are genuine failures — the wire was reached and the turn ran, then died.
+    // A failure inside `quickFailMs` would be refunded as "the link killed it", which
+    // is a different case and has its own check above.
+    clock.advance(40000);
     scheduler.observeInterrupt('s1', 'network.stream', {}, 100 + i);
     await new Promise((resolve) => setImmediate(resolve));
     await fireArmed(clock, scheduler);
@@ -321,7 +417,7 @@ await checkAsync('a human message refills the budget', async () => {
   await new Promise((resolve) => setImmediate(resolve));
   await fireArmed(clock, scheduler);
   assert.equal(sent.length, 1);
-  clock.advance(5000); // real time passes between failures
+  clock.advance(40000); // real time passes; the turn ran for a while before failing
   scheduler.observeInterrupt('s1', 'network.stream', {}, 21);
   await new Promise((resolve) => setImmediate(resolve));
   await fireArmed(clock, scheduler);
@@ -396,16 +492,35 @@ await checkAsync('a manual click with no live agent reports why', async () => {
   assert.equal(result.status, 'no-agent');
 });
 
-await checkAsync('a browser online hint short-circuits the probe wait', async () => {
-  const { scheduler, clock, sent } = makeScheduler({ failProbes: 99 });
+await checkAsync('a browser online hint is a trigger, not proof: the probe still decides', async () => {
+  // `navigator.onLine` only says an interface is up — a captive portal or a
+  // routed-nowhere VPN still reports online, so the hint must never authorise a
+  // send by itself. The first probe fails and the hint's OWN probe succeeds.
+  const { scheduler, clock, sent } = makeScheduler({ failProbes: 1 });
   scheduler.onNetworkDown('browser');
   scheduler.observeInterrupt('s1', 'network.down', {}, 60);
   await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(scheduler.snapshot('s1').armed, false);
+  assert.equal(scheduler.snapshot('s1').armed, false, 'the failed probe parked the episode');
   scheduler.onNetworkRecovered('browser');
   await new Promise((resolve) => setImmediate(resolve));
   await fireArmed(clock, scheduler);
-  assert.equal(sent.length, 1, 'the user reconnecting is proof enough');
+  assert.equal(sent.length, 1, 'the hint triggered a probe, and the probe confirmed the wire');
+});
+
+await checkAsync('a browser online hint while the probe still fails does NOT send', async () => {
+  // The regression this pins: the hint used to stamp `lastProbe.ok = true`, which
+  // satisfied the send-time freshness gate and burned a budget slot retrying into
+  // a wire that was still dead.
+  const { scheduler, clock, sent } = makeScheduler({ failProbes: 99 });
+  scheduler.onNetworkDown('browser');
+  scheduler.observeInterrupt('s1', 'network.down', {}, 61);
+  await new Promise((resolve) => setImmediate(resolve));
+  scheduler.onNetworkRecovered('browser');
+  assert.equal(scheduler.lastProbeFresh(), false, 'the hint is not evidence by itself');
+  await new Promise((resolve) => setImmediate(resolve));
+  await fireArmed(clock, scheduler);
+  assert.equal(sent.length, 0, 'a reconnect event is not proof the wire came back');
+  assert.equal(scheduler.snapshot('s1').attempts, 0, 'and the false alarm burned no budget');
 });
 
 await checkAsync('a double click cannot double-send', async () => {
@@ -463,6 +578,73 @@ check('decodeZstdTail reads the newest frames and stops at the turn boundary', (
 
   assert.equal(decodeZstdTail(Buffer.alloc(0)), '', 'an empty file is empty, not a throw');
   assert.equal(decodeZstdTail(Buffer.from('not zstd at all', 'utf8')), '', 'a non-zstd file is empty, not a throw');
+});
+
+check('a turn longer than the frame window still shows its boundary', () => {
+  // Measured production defect: the scan asks for a tiny tail (`minLines: 4`)
+  // and the reader used to give up after 64 frames. A turn that had been running
+  // for many steps kept its `turn/start` further back than that, so the window
+  // held events but ZERO boundaries, `classifyRecovery` answered "nothing to
+  // resume", and the boot scan skipped exactly the sessions that had lost the
+  // most work — the longer the turn, the more reliably it was skipped.
+  const frames = [logLine({ type: 'turn/start', seq: 1, data: { turn: 7 } })];
+  for (let seq = 2; seq <= 200; seq += 1) {
+    frames.push(logLine({ type: 'step/start', seq, data: { turn: 7, step: seq } }));
+  }
+  const buf = zstdFrames(frames);
+
+  const shortWindow = decodeZstdTail(buf, { minLines: 4, hardMaxFrames: 64 });
+  assert.equal(classifyRecovery(parseLogLines(shortWindow)), null, 'a 64-frame window cannot see this boundary — that was the bug');
+
+  const widened = decodeZstdTail(buf, { minLines: 4 });
+  assert.equal(classifyRecovery(parseLogLines(widened))?.reason, 'process.exit', 'the widened search must reach the open turn');
+});
+
+check('the widened search still stops at the boundary it finds', () => {
+  // Widening must not become "read the whole log": the first boundary going
+  // backwards is the answer, and everything older is wasted work.
+  const frames = [logLine({ type: 'turn/start', seq: 1, data: { turn: 1 } })];
+  for (let seq = 2; seq <= 120; seq += 1) {
+    frames.push(logLine({ type: 'step/start', seq, data: { turn: 2, step: seq } }));
+  }
+  frames.push(logLine({ type: 'turn/end', seq: 121, data: { reason: { kind: 'completed' } } }));
+  const decoded = parseLogLines(decodeZstdTail(zstdFrames(frames), { minLines: 4 }));
+  assert.equal(decoded[decoded.length - 1].seq, 121, 'the newest event is present');
+  assert.equal(decoded.length, 4, 'exactly the asked-for tail: the boundary plus `minLines`, not the whole log');
+  assert.equal(decoded.some((event) => event.type === 'turn/start'), false, 'nothing older than the boundary was decoded');
+});
+
+check('a payload that merely mentions the boundary is not a boundary', () => {
+  // Live-session defect found while verifying the widening above: the newest
+  // frame held an assistant message whose TEXT quoted `turn/end`, the substring
+  // test called that a boundary, the search stopped after one frame, and the
+  // window it returned had no boundary event in it at all — `classifyRecovery`
+  // answered "nothing to resume" for a session with an open turn.
+  const openTurn = logLine({ type: 'turn/start', seq: 1, data: { turn: 41 } });
+  const chatter = [
+    logLine({
+      type: 'assistant/message',
+      seq: 2,
+      data: { content: [{ type: 'text', text: 'Note: the log writes a turn/end record when the turn closes.' }] },
+    }),
+    logLine({ type: 'step/end', seq: 3, data: { step: 7 } }),
+    logLine({ type: 'tool/result', seq: 4, data: { ok: true } }),
+    logLine({ type: 'job/registered', seq: 5, data: { id: 'job-1' } }),
+  ].join('');
+  const decoded = parseLogLines(decodeZstdTail(zstdFrames([openTurn, chatter]), { minLines: 4 }));
+  assert.equal(decoded[0]?.type, 'turn/start', 'the search must keep widening past a quoted boundary');
+  assert.equal(classifyRecovery(decoded)?.reason, 'process.exit');
+});
+
+check('a corrupt frame does not hide the boundary behind it', () => {
+  // A killed process can leave a frame whose bytes are garbage rather than merely
+  // cut short (a truncated tail still decodes — zstd returns what it had). Giving
+  // up at the first unreadable slice reports "no interruption" for the exact log
+  // this scan exists to rescue, so the search skips it and keeps looking back.
+  const older = zstdCompressSync(Buffer.from(logLine({ type: 'turn/start', seq: 1, data: { turn: 3 } })));
+  const corrupt = Buffer.from([0x28, 0xb5, 0x2f, 0xfd, 0x04, 0x00, 0x11, 0x22, 0x33, 0x44]);
+  const decoded = parseLogLines(decodeZstdTail(Buffer.concat([older, corrupt]), { minLines: 4 }));
+  assert.equal(decoded[0]?.type, 'turn/start', 'the boundary behind the corrupt frame is still found');
 });
 
 check('parseLogLines survives the torn final line a crashed writer leaves', () => {
@@ -568,6 +750,68 @@ await checkAsync('startup recovery seeds an episode and wakes a dormant session'
   assert.equal(summary.woken, 1);
 });
 
+await checkAsync('the startup wake waits for the readiness gate, and a broken gate still wakes', async () => {
+  // 2026-12-05 regression: waking before the preset rows were mounted produced an
+  // agent whose tool layer stayed empty, so every tool call answered "unknown tool".
+  const order = [];
+  const base = {
+    config: normalizeConfig({}),
+    core: { observeInterrupt: () => {} },
+    home: 'D:/home',
+    listLogs: () => [{ sessionId: 'session-gate', project: 'p', file: 'f', mtimeMs: 1 }],
+    readTail: () => logLine({ type: 'turn/start' }),
+    resolveAgent: () => undefined,
+  };
+  await recoverInterruptedSessions({
+    ...base,
+    isReady: async () => { order.push('ready'); },
+    wake: async () => { order.push('wake'); },
+  });
+  assert.deepEqual(order, ['ready', 'wake'], 'the gate must settle before the wake, or the agent is born toolless');
+
+  const woken = [];
+  const summary = await recoverInterruptedSessions({
+    ...base,
+    isReady: async () => { throw new Error('preset registry unavailable'); },
+    wake: async (id) => { woken.push(id); },
+  });
+  assert.deepEqual(woken, ['session-gate'], 'a gate that throws is fail-open: recovery is a convenience, never a dependency');
+  assert.equal(summary.woken, 1);
+});
+
+await checkAsync('the watchdog records the tool count a wake produced, and never fails the recovery', async () => {
+  const base = {
+    config: normalizeConfig({}),
+    core: { observeInterrupt: () => {} },
+    home: 'D:/home',
+    listLogs: () => [{ sessionId: 'session-dog', project: 'p', file: 'f', mtimeMs: 1 }],
+    readTail: () => logLine({ type: 'turn/start' }),
+    resolveAgent: () => undefined,
+    wake: async () => {},
+  };
+  const toolless = await recoverInterruptedSessions({
+    ...base,
+    watchTools: async () => ({ tools: 2, warning: '预设插件未挂载' }),
+  });
+  assert.equal(toolless.items[0].tools, 2, 'the item carries the observed tool count');
+  assert.equal(toolless.items[0].toolWarning, '预设插件未挂载', 'a toolless agent is recorded, not silently accepted');
+  assert.equal(toolless.woken, 1, 'the warning does not undo the wake');
+
+  const healthy = await recoverInterruptedSessions({
+    ...base,
+    watchTools: async () => ({ tools: 28, warning: null }),
+  });
+  assert.equal(healthy.items[0].tools, 28);
+  assert.equal(healthy.items[0].toolWarning, null, 'a full catalog raises nothing');
+
+  const broken = await recoverInterruptedSessions({
+    ...base,
+    watchTools: async () => { throw new Error('log disappeared'); },
+  });
+  assert.equal(broken.woken, 1, 'an observation must never fail a recovery');
+  assert.equal(broken.items[0].tools, undefined);
+});
+
 await checkAsync('a human stop is never resurrected by the scan', async () => {
   const seeded = [];
   const woken = [];
@@ -617,6 +861,37 @@ await checkAsync('the scan obeys its cap and its switches', async () => {
   assert.deepEqual((await run({ startupResume: false })).seeded, [], 'the startup switch turns the scan off');
   assert.deepEqual((await run({ autoResume: false })).seeded, [], 'recovery is an auto-resume, so it obeys that switch too');
   assert.deepEqual((await run({ startupResumeLimit: 0 })).seeded, [], 'a zero cap means never');
+});
+
+await checkAsync('only an episode the policy would resume takes a startup slot', async () => {
+  // Measured production defect: the boot scan of 11-21 spent its whole limit of
+  // three on sessions whose reason was `error`, which the default policy refuses
+  // (`autoResumeOnError: false`). Nothing was resumed, and the one session that
+  // really had been cut off — an open turn — never got a slot: whether recovery
+  // happened came down to luck about which logs happened to be newer.
+  const logs = [
+    { sessionId: 'session-error', project: 'p', file: 'a', mtimeMs: 2 },
+    { sessionId: 'session-crashed', project: 'p', file: 'b', mtimeMs: 1 },
+  ];
+  const tails = {
+    a: logLine({ type: 'turn/end', data: { reason: { kind: 'error', error: { code: 'UNKNOWN', message: 'boom' } } } }),
+    b: logLine({ type: 'turn/start', data: { turn: 9 } }),
+  };
+  const seeded = [];
+  const woken = [];
+  const summary = await recoverInterruptedSessions({
+    config: normalizeConfig({ startupResumeLimit: 1 }),
+    core: { observeInterrupt: (id) => seeded.push(id), reasonAllowed: (reason) => reason !== 'error' },
+    home: 'D:/home',
+    listLogs: () => logs,
+    readTail: (file) => tails[file],
+    resolveAgent: () => undefined,
+    wake: async (id) => { woken.push(id); },
+  });
+  assert.deepEqual(seeded, ['session-error', 'session-crashed'], 'both keep their episode, so both keep a usable pill');
+  assert.deepEqual(summary.items.map((item) => item.allowed), [false, true], 'the record says which verdict the policy refused');
+  assert.deepEqual(woken, ['session-crashed'], 'the one slot went to the session that could actually use it');
+  assert.equal(summary.resumed, 1, 'the cap counts resumable episodes, not verdicts');
 });
 
 await checkAsync('a session that cannot be reopened still keeps its episode', async () => {
@@ -694,27 +969,32 @@ await checkAsync('startupResume: false keeps a process.exit episode inert', asyn
 // ── WiFi reconnect (the reported bug) ───────────────────────────────────────
 
 await checkAsync('a browser `online` edge is honoured even with no probe failure yet', async () => {
-  // The reported bug, exactly. A probe pass takes up to ~137 s (retries ×
-  // backoff), so `networkDown` is usually STILL FALSE when the browser announces
-  // the reconnect. The recovery edge used to be discarded right there, leaving
-  // the session stopped forever — "WiFi 重连后不会自动接续".
+  // The reported bug, exactly. A probe pass takes time, so `networkDown` is
+  // usually STILL FALSE when the browser announces the reconnect. The recovery
+  // edge used to be discarded right there, leaving the session stopped forever —
+  // "WiFi 重连后不会自动接续". It is now a TRIGGER for a real probe (never evidence
+  // by itself), and the probe's `false -> true` verdict is what arms.
   const { scheduler, clock, sent } = makeScheduler();
   scheduler.observeInterrupt('s1', 'network.stream', {}, 70);
   await new Promise((resolve) => setImmediate(resolve));
   // Reproduce exactly what a probe pass mid-flight leaves behind: the episode is
   // recorded, but no failure has been observed yet, so `networkDown` is still
-  // false. This is the COMMON case, because a pass can span ~137 s of retries.
+  // false. This is the COMMON case.
   const state = scheduler.state('s1');
   state.armed = false;
   if (state.timer !== null) { scheduler.clearTimeout(state.timer); state.timer = null; }
   state.probing = false;
   scheduler.networkDown = false;
+  scheduler.net.reachable = false;
   scheduler.lastProbe = null;
   assert.equal(scheduler.snapshot('s1').armed, false, 'nothing armed while the link is unproven');
 
   scheduler.onNetworkRecovered('browser');
+  assert.equal(scheduler.lastProbeFresh(), false,
+    'THE FIX: a reconnect event is not, by itself, evidence the wire is back');
+  await new Promise((resolve) => setImmediate(resolve));
   assert.equal(scheduler.lastProbeFresh(), true,
-    'THE FIX: the reconnect is recorded as fresh evidence instead of being discarded');
+    'the real probe the edge triggered is what records fresh evidence');
   assert.equal(scheduler.snapshot('s1').armed, true, 'and it arms the resume right away');
   await fireArmed(clock, scheduler);
   assert.equal(sent.length, 1, 'firing after the ~2 s cooldown');
@@ -815,16 +1095,32 @@ await checkAsync('the fast check starts every target in parallel, one attempt ea
   void pending;
 });
 
-await checkAsync('the fast check accepts any HTTP status as proof the wire works', async () => {
+await checkAsync('the fast check refuses a 5xx as proof the wire works', async () => {
+  // A 5xx is the signature of a local TLS-terminating accelerator (or a captive
+  // portal): something ANSWERS while the real link is dead. Counting it as
+  // reachable is what let the plugin burn its entire auto-resume budget offline
+  // and then refuse to resume once the WiFi was actually back — the reported bug.
+  const result = await probeReachable({
+    urls: ['https://blocked.test'],
+    timeoutMs: 50,
+    fetchImpl: () => Promise.resolve({ status: 502 }),
+  });
+  assert.equal(result.ok, false, 'a 502 from a middlebox is NOT proof the wire works');
+  assert.match(String(result.lastError?.message), /502/);
+});
+
+await checkAsync('the fast check still treats a 4xx as proof the wire works', async () => {
+  // A 4xx means the server ANSWERED — no amount of waiting fixes a 401, and the
+  // transport clearly worked. Only a 5xx is ambiguous enough to distrust.
   const result = await probeReachable({
     urls: ['https://blocked.test', 'https://a.test'],
     timeoutMs: 50,
     fetchImpl: (url) => (url === 'https://blocked.test'
-      ? Promise.reject(new Error('getaddrinfo ENOTFOUND'))
-      : Promise.resolve({ status: 503 })),
+      ? Promise.resolve({ status: 503 })
+      : Promise.resolve({ status: 403 })),
   });
-  assert.equal(result.ok, true, 'a 5xx still means something answered');
-  assert.equal(result.status, 503);
+  assert.equal(result.ok, true, 'a 4xx still means the wire works');
+  assert.equal(result.status, 403);
   assert.equal(result.url, 'https://a.test');
 });
 
@@ -973,6 +1269,290 @@ await checkAsync('a transport failure outranks a check that answered a second ea
   await fireArmed(clock, scheduler);
   assert.equal(sent.length, 1, 'it does send once a fresh check passes');
   assert.ok(probes.length > before, 'and that send was gated on a NEW check');
+});
+
+await checkAsync('a proven recovery refills the auto-resume budget an outage burned', async () => {
+  // The budget is a rate limit, not a lifetime sentence. Three attempts spent
+  // against a dead wire used to disable auto-resume until a human typed
+  // something, so a WiFi drop could silently kill the feature for the rest of the
+  // day — "真正连上网络之后反而不重试". Only a PROVEN recovery may hand it back.
+  const { scheduler, clock, sent } = makeScheduler({ config: { maxAutoResumes: 3, quickFailMs: 30000 } });
+  // The lying probe of the reported bug: something answered while the wire was
+  // dead, so the plugin believed the link was up and retried into it.
+  scheduler.probe = async () => ({ ok: true, attempts: 1, ms: 3 });
+  for (let i = 0; i < 3; i += 1) {
+    // Past BOTH `minResumeGapMs` and `quickFailMs`: each failure must arrive late,
+    // i.e. the turn really ran for a while and then died. A failure inside
+    // `quickFailMs` is a different event — the link killed the resume on arrival —
+    // and it hands the attempt back instead of spending it (`a resume that dies on
+    // arrival hands the attempt back`, below). Only genuinely spent attempts belong
+    // in this budget.
+    if (i > 0) clock.advance(40000);
+    scheduler.observeInterrupt('s1', 'network.stream', { message: 'fetch failed' }, i + 1);
+    await new Promise((resolve) => setImmediate(resolve));
+    await fireArmed(clock, scheduler);
+  }
+  assert.equal(scheduler.snapshot('s1').attempts, 3, 'three attempts spent against a dead wire');
+  assert.equal(sent.length, 3);
+  assert.equal(scheduler.snapshot('s1').stopped, true, 'the episode is still open');
+
+  // A fourth failure is still refused: the cap must keep working.
+  clock.advance(40000);
+  scheduler.observeInterrupt('s1', 'network.stream', { message: 'fetch failed' }, 10);
+  await new Promise((resolve) => setImmediate(resolve));
+  await fireArmed(clock, scheduler);
+  assert.equal(sent.length, 3, 'the cap must still stop a retry storm');
+
+  // The wire REALLY comes back — proven by a probe false→true edge, not a hint.
+  let wireUp = false;
+  scheduler.probe = async () => (wireUp
+    ? { ok: true, attempts: 1, ms: 3 }
+    : { ok: false, attempts: 1, ms: 3, lastError: { message: 'no route to host' } });
+  await scheduler.checkNetwork('timer');
+  assert.equal(scheduler.net.reachable, false, 'the link is measured down');
+  wireUp = true;
+  await scheduler.checkNetwork('timer');
+  assert.equal(scheduler.net.reachable, true, 'the link is measured up again');
+  assert.equal(scheduler.snapshot('s1').attempts, 0,
+    'the spent budget is handed back on a proven recovery');
+  await fireArmed(clock, scheduler);
+  assert.equal(sent.length, 4, 'so the session auto-resumes instead of staying stuck');
+});
+
+await checkAsync('a steady heartbeat does NOT refill the budget', async () => {
+  // The refill is tied to the false→true EDGE. Refilling on every tick would turn
+  // the cap into no cap at all and re-open the retry storm it exists to stop.
+  const { scheduler, clock, sent } = makeScheduler({ config: { maxAutoResumes: 1 } });
+  scheduler.probe = async () => ({ ok: true, attempts: 1, ms: 3 });
+  scheduler.observeInterrupt('s1', 'network.stream', { message: 'fetch failed' }, 1);
+  await new Promise((resolve) => setImmediate(resolve));
+  await fireArmed(clock, scheduler);
+  assert.equal(scheduler.snapshot('s1').attempts, 1);
+  await scheduler.checkNetwork('timer');
+  await scheduler.checkNetwork('timer');
+  assert.equal(scheduler.snapshot('s1').attempts, 1, 'the cap holds across steady heartbeats');
+  await fireArmed(clock, scheduler);
+  assert.equal(sent.length, 1, 'and no extra send sneaks through');
+});
+
+await checkAsync('a resume that dies on arrival hands the attempt back and holds the next try', async () => {
+  // The reported bug, first half: while the link was down the plugin kept sending,
+  // spent all three attempts, and the reconnect an hour later had nothing left. An
+  // attempt whose turn dies inside `quickFailMs` never got a fair chance — the turn
+  // barely started, so what failed is the wire, and the attempt says nothing about
+  // the endpoint. Refunding it is what keeps the budget for attempts that were
+  // genuinely refused.
+  const { scheduler, clock, sent } = makeScheduler({
+    config: {
+      maxAutoResumes: 3, minResumeGapMs: 0, quickFailMs: 30000, retryBackoffMs: 2000, retryBackoffMaxMs: 60000,
+    },
+  });
+  // The lying probe of the reported case: something answered while the wire was dead.
+  let wireUp = true;
+  scheduler.probe = async () => (wireUp
+    ? { ok: true, attempts: 1, ms: 3 }
+    : { ok: false, attempts: 1, ms: 3, lastError: { message: 'no route to host' } });
+  scheduler.observeInterrupt('s1', 'network.stream', { message: 'fetch failed' }, 1);
+  await new Promise((resolve) => setImmediate(resolve));
+  await fireArmed(clock, scheduler);
+  assert.equal(sent.length, 1, 'the first attempt really goes out');
+  assert.equal(scheduler.snapshot('s1').attempts, 1);
+
+  // It comes straight back: the resume died on arrival — and this time the probe
+  // agrees the wire is gone, so the next `online` edge is a real one.
+  wireUp = false;
+  clock.advance(1000);
+  scheduler.observeInterrupt('s1', 'network.stream', { message: 'socket hang up' }, 2);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(scheduler.snapshot('s1').attempts, 0,
+    'an attempt the link killed is refunded, not spent');
+  assert.equal(scheduler.snapshot('s1').failStreak, 1, 'and it is counted as a strike');
+  const heldUntil = scheduler.snapshot('s1').retryAt;
+  assert.ok(heldUntil > scheduler.now(), 'and the next try is held back');
+  await fireArmed(clock, scheduler, 1000);
+  assert.equal(sent.length, 1, 'the hold is respected instead of fired again at once');
+
+  // The hold is a backoff, not a wall: a PROVEN recovery voids it immediately,
+  // because a timer set for a link that is already gone would make the user wait
+  // for nothing — 「重连后还是不动」 is the very complaint this is here to avoid.
+  assert.ok(scheduler.snapshot('s1').retryAt > 0, 'still inside the hold');
+  wireUp = true;
+  await scheduler.checkNetwork('timer');
+  assert.equal(scheduler.snapshot('s1').retryAt, 0, 'a proven recovery lifts the hold');
+  scheduler.observeIdle('s1');
+  await new Promise((resolve) => setImmediate(resolve));
+  await fireArmed(clock, scheduler);
+  assert.equal(sent.length, 2, 'so the reconnect resumes without waiting out the timer');
+});
+
+await checkAsync('an attempt cannot reuse the measurement that already failed', async () => {
+  // `lastProbeFresh()` only asks "was there a recent success". A single answer taken
+  // before the drop therefore authorised attempt after attempt with no new
+  // information at all — that is how one lucky probe burned the whole budget. An
+  // attempt must rest on a measurement that did not exist when the last one failed.
+  const { scheduler, clock, sent } = makeScheduler({ config: { minResumeGapMs: 0 } });
+  scheduler.probe = async () => ({ ok: true, attempts: 1, ms: 3 });
+  await scheduler.checkNetwork('timer');
+  scheduler.observeInterrupt('s1', 'network.stream', { message: 'fetch failed' }, 1);
+  await new Promise((resolve) => setImmediate(resolve));
+  await fireArmed(clock, scheduler);
+  assert.equal(sent.length, 1);
+  assert.equal(scheduler.snapshot('s1').attempts, 1, 'this attempt counted (it did not die on arrival)');
+  assert.ok(scheduler.now() - scheduler.lastProbe.at < 15000, 'the authorising check is still "fresh"');
+
+  // Still the same measurement, still fresh: no new information, no new attempt.
+  // The fire window has to outlast the arm delay (`resumeDelayMs`, 2 s), otherwise
+  // a mutation that deletes this gate would still send nothing and the check would
+  // report success for the wrong reason.
+  scheduler.observeIdle('s1');
+  await new Promise((resolve) => setImmediate(resolve));
+  await fireArmed(clock, scheduler, 3000);
+  assert.equal(sent.length, 1, 'no new evidence, no new attempt');
+
+  // One completed check later the evidence IS new, and the retry proceeds.
+  await scheduler.checkNetwork('timer');
+  scheduler.observeIdle('s1');
+  await new Promise((resolve) => setImmediate(resolve));
+  await fireArmed(clock, scheduler);
+  assert.equal(sent.length, 2, 'a new measurement does authorise the retry');
+});
+
+await checkAsync('a proven recovery refunds a session filed as a plain error', async () => {
+  // The reported bug, second half: 「重新联网时因为次数耗尽导致无法接续」. A WiFi drop
+  // reaches this machine's logs as "Provider finish_reason: error" — an `error`, not
+  // a `network.*` — and the refund used to be keyed on `network.*` only. So the exact
+  // sessions the feature exists for were the ones that never got their budget back.
+  const { scheduler, clock, sent } = makeScheduler({ config: { maxAutoResumes: 1, autoResumeOnError: true, minResumeGapMs: 0 } });
+  let wireUp = true;
+  scheduler.probe = async () => (wireUp
+    ? { ok: true, attempts: 1, ms: 3 }
+    : { ok: false, attempts: 1, ms: 3, lastError: { message: 'no route to host' } });
+  await scheduler.checkNetwork('timer');
+  const detail = { message: 'Provider finish_reason: error', code: 'PI_AI_ERROR' };
+
+  scheduler.observeInterrupt('s2', 'error', detail, 1);
+  await new Promise((resolve) => setImmediate(resolve));
+  await fireArmed(clock, scheduler);
+  assert.equal(sent.length, 1, 'the opt-in lets a plain error resume once');
+  assert.equal(scheduler.snapshot('s2').attempts, 1);
+
+  // A LATE failure spends nothing extra: the cap holds.
+  clock.advance(60000);
+  scheduler.observeInterrupt('s2', 'error', detail, 2);
+  await new Promise((resolve) => setImmediate(resolve));
+  await fireArmed(clock, scheduler);
+  assert.equal(sent.length, 1, 'the cap still stops a retry storm');
+
+  // The outage-shaped recovery: measured down, then measured up again.
+  wireUp = false;
+  await scheduler.checkNetwork('timer');
+  wireUp = true;
+  await scheduler.checkNetwork('timer');
+  assert.equal(scheduler.snapshot('s2').attempts, 0,
+    'a proven recovery refunds a plain-error episode too, not only `network.*`');
+  await new Promise((resolve) => setImmediate(resolve));
+  await fireArmed(clock, scheduler);
+  assert.equal(sent.length, 2, 'so the reconnected session continues instead of staying stuck');
+});
+
+// ── reopening a session nothing is driving ──────────────────────────────────
+//
+// The measured failure these pin: after a host restart the startup scan classified
+// two interrupted sessions, seeded the episodes, and `agents.resume` threw — the
+// host had not finished wiring its services at mount time. No agent means no turn,
+// no status edge and no inbox event, so every gate in the scheduler was correct and
+// none of them ever ran again. Both sessions stayed dead until a person typed 继续.
+
+await checkAsync('an episode with no agent asks the host to reopen the session', async () => {
+  const wakes = [];
+  const { scheduler } = makeScheduler({
+    resolveAgent: () => undefined,
+    wake: async (sessionId) => { wakes.push(sessionId); },
+  });
+  scheduler.resolveAgent = () => undefined;
+  scheduler.observeInterrupt('s-rev', 'host.exit', { recovered: true }, 1);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(wakes, ['s-rev'],
+    'a stopped session with no agent must ask for a reopen; without that no edge can ever arrive again');
+});
+
+await checkAsync('reopening is spaced, not retried on every gate', async () => {
+  let attempts = 0;
+  const { scheduler } = makeScheduler({
+    wake: async () => { attempts += 1; throw new Error('session persistence is not configured'); },
+  });
+  scheduler.resolveAgent = () => undefined;
+  scheduler.observeInterrupt('s-rev2', 'process.exit', {}, 1);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(attempts, 1, 'the first attempt happens immediately');
+  assert.equal(scheduler.snapshot('s-rev2').wakeError !== null, true,
+    'the failure must be recorded, not swallowed');
+
+  // Every gate that runs in between must respect the spacing — a host that is
+  // still booting must not be asked once per heartbeat.
+  scheduler.evaluate('s-rev2', 'test');
+  scheduler.sweep();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(attempts, 1, 'an attempt must not stack on the one already scheduled');
+});
+
+await checkAsync('reopening gives up after a bounded number of tries', async () => {
+  let attempts = 0;
+  const { scheduler, clock } = makeScheduler({
+    config: { retryBackoffMs: 100, retryBackoffMaxMs: 200 },
+    wake: async () => { attempts += 1; throw new Error('nope'); },
+  });
+  scheduler.resolveAgent = () => undefined;
+  scheduler.observeInterrupt('s-rev3', 'host.exit', {}, 1);
+  await new Promise((resolve) => setImmediate(resolve));
+  for (let i = 0; i < 12; i += 1) {
+    clock.advance(500);
+    scheduler.evaluate('s-rev3', 'test');
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+  assert.equal(attempts, 5, `reopening must stop at WAKE_ATTEMPTS (5), tried ${attempts}`);
+});
+
+await checkAsync('a session reopened later is then resumed', async () => {
+  const agents = new Map();
+  const { scheduler, clock, sent } = makeScheduler({
+    config: { minResumeGapMs: 0, resumeDelayMs: 2000 },
+    wake: async (sessionId) => {
+      // Exactly what the real service does: publish an idle agent for the session.
+      agents.set(sessionId, makeAgent('idle'));
+    },
+  });
+  scheduler.resolveAgent = (sessionId) => agents.get(sessionId);
+  scheduler.observeInterrupt('s-rev4', 'host.exit', {}, 1);
+  await new Promise((resolve) => setImmediate(resolve));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(scheduler.snapshot('s-rev4').armed, true,
+    'once the agent exists the normal gates must take over and arm the send');
+  await fireArmed(clock, scheduler);
+  assert.equal(sent.length, 1, 'the reopened session must actually be resumed');
+});
+
+await checkAsync('a new interruption earns fresh reopen attempts', async () => {
+  let attempts = 0;
+  const { scheduler, clock } = makeScheduler({
+    config: { retryBackoffMs: 100, retryBackoffMaxMs: 200 },
+    wake: async () => { attempts += 1; throw new Error('nope'); },
+  });
+  scheduler.resolveAgent = () => undefined;
+  scheduler.observeInterrupt('s-rev5', 'host.exit', {}, 1);
+  await new Promise((resolve) => setImmediate(resolve));
+  for (let i = 0; i < 8; i += 1) {
+    clock.advance(500);
+    scheduler.evaluate('s-rev5', 'test');
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+  const spent = attempts;
+  assert.equal(spent, 5);
+  // A different interruption is different evidence: the counter starts over, or a
+  // session that could not be reopened an hour ago would stay unopenable forever.
+  scheduler.observeInterrupt('s-rev5', 'host.exit', {}, 2);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(attempts, spent + 1, 'a new episode must be allowed to try reopening again');
 });
 
 // ── report ──────────────────────────────────────────────────────────────────

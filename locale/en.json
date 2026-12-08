@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Continue button",
-    "description": "Adds a Continue button under the composer: restart an interrupted session in one click, auto-resume 1-3s after a network drop or an upstream cut, and pick up sessions a process exit left mid-turn after a restart."
+    "description": "Adds a Continue button under the composer: restart an interrupted session in one click, auto-resume 1-3s after a network drop or an upstream cut, and pick up sessions a process exit left mid-turn after a restart.; and one-click handoff: open a new session in the same workspace with「交接（session id）」prefilled"
   },
   "button": {
     "resume": "Continue",

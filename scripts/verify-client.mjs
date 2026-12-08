@@ -184,21 +184,32 @@ function load({ hostValue, fetchImpl, online = true, lang = 'zh-CN' }) {
   return { registration, moduleExports, react, requests, listeners, context };
 }
 
-/** Walk a rendered tree and collect its text + the button node. */
+/** Walk a rendered tree and collect its text + the action buttons. */
 function inspect(tree) {
   let button = null;
+  let handoffButton = null;
+  const buttons = [];
   const texts = [];
   const walk = (node) => {
     if (node === null || node === undefined || node === false) return;
     if (Array.isArray(node)) { node.forEach(walk); return; }
     if (typeof node === 'string' || typeof node === 'number') { texts.push(String(node)); return; }
     if (typeof node !== 'object') return;
-    if (node.type === 'button') button = node;
+    if (node.type === 'button') {
+      // The dock renders two actions now. Identify them by their declared action
+      // rather than by document order: "last button" silently became the handoff
+      // button the moment it was added, and three tests started clicking the wrong
+      // one while still passing their own weaker assertions.
+      const action = node.props?.['data-dsh-continue-guard-action'];
+      buttons.push({ action, node });
+      if (action === 'resume') button = node;
+      if (action === 'handoff') handoffButton = node;
+    }
     (node.children ?? []).forEach(walk);
     // Function components (glyphs) only matter for their side effects, not text.
   };
   walk(tree);
-  return { button, text: texts.join('').trim(), texts };
+  return { button, handoffButton, buttons, text: texts.join('').trim(), texts };
 }
 
 /**
@@ -233,8 +244,28 @@ function makeSessions({ fail = '', requestId = 'rid-1', noBinding = false, promp
   return { sessions, calls };
 }
 
+/**
+ * A stand-in for the workspace shell.
+ *
+ * Only `startSession` is modelled, and it records its exact arguments: the whole
+ * feature is "call the shell's own New Session entry with a workspace id and a
+ * prompt", so the call's shape IS the contract. A fake that accepted anything would
+ * be more permissive than the real shell and could not fail the way it does.
+ */
+function makeWorkspace() {
+  const calls = [];
+  return {
+    calls,
+    workspace: {
+      startSession(workspaceId, options) {
+        calls.push({ workspaceId, options });
+      },
+    },
+  };
+}
+
 /** The plugin context a client half is handed, minus the parts under test. */
-function makeCtx({ sessions = undefined, registrations = [], disposers = [] } = {}) {
+function makeCtx({ sessions = undefined, workspace = undefined, registrations = [], disposers = [] } = {}) {
   return {
     effect(fn) {
       const disposer = fn();
@@ -245,7 +276,17 @@ function makeCtx({ sessions = undefined, registrations = [], disposers = [] } = 
     // the whole reason the capture is deferred.
     inject(names, fn) {
       registrations.push({ kind: 'inject', names });
-      if (names.includes('sessions') && sessions !== null && sessions !== undefined) fn({ sessions });
+      const scope = {};
+      let any = false;
+      if (names.includes('sessions') && sessions !== null && sessions !== undefined) {
+        scope.sessions = sessions;
+        any = true;
+      }
+      if (names.includes('uiWorkspace') && workspace !== null && workspace !== undefined) {
+        scope.uiWorkspace = workspace;
+        any = true;
+      }
+      if (any) fn(scope);
     },
     slots: {
       inject(name, fn) { registrations.push({ kind: 'slotInject', name }); fn(); },
@@ -262,7 +303,12 @@ async function render(hostValue, extra = {}) {
 
   const registrations = [];
   const disposers = [];
-  const ctx = makeCtx({ sessions: 'sessions' in extra ? extra.sessions : makeSessions().sessions, registrations, disposers });
+  const ctx = makeCtx({
+    sessions: 'sessions' in extra ? extra.sessions : makeSessions().sessions,
+    workspace: 'workspace' in extra ? extra.workspace : makeWorkspace().workspace,
+    registrations,
+    disposers,
+  });
   apply.apply(ctx);
   const registered = registrations.find((r) => r.kind === 'register');
   assert.ok(registered !== undefined, 'nothing was registered into a slot');
@@ -568,6 +614,104 @@ await check('the browser edges are still forwarded after mount', async () => {
   const { listeners } = await render(IDLE, { online: true });
   assert.ok(Array.isArray(listeners.offline) && listeners.offline.length > 0, 'no offline listener registered');
   assert.ok(Array.isArray(listeners.online) && listeners.online.length > 0, 'no online listener registered');
+});
+
+// ── one-click handoff ───────────────────────────────────────────────────────
+//
+// The feature is exactly "call the shell's own New Session entry with a workspace
+// id and a prompt", so these checks pin the CALL SHAPE, not the visual result: a
+// wrong workspace id opens a conversation somewhere else, and a wrong prompt text
+// loses the only link back to the session being handed off.
+
+const HANDOFF_VALUE = {
+  sessionId: 's1',
+  prompt: '交接（s1）',
+  workspace: { id: 'ws-first', path: 'E:\\UnityHub\\First', title: 'First' },
+};
+
+/** Route the fetch stub by URL: the pill polls /state, the handoff posts /handoff. */
+function handoffFetch(handoffBody = HANDOFF_VALUE) {
+  return async (url, init) => {
+    if (String(url).includes('/handoff')) {
+      return { ok: true, status: 200, json: async () => ({ ok: true, value: handoffBody }) };
+    }
+    return { ok: true, status: 200, json: async () => ({ ok: true, value: IDLE }) };
+  };
+}
+
+await check('the dock renders a handoff action next to continue', async () => {
+  const { rendered } = await render(IDLE);
+  assert.ok(rendered.handoffButton !== undefined, 'no handoff button rendered');
+  assert.ok(rendered.buttons.length === 2, `expected two actions, got ${rendered.buttons.length}`);
+  assert.ok(rendered.text.includes('交接'), `label was "${rendered.text}"`);
+});
+
+await check('handoff opens the shell\'s own New Session with the workspace id', async () => {
+  const workspace = makeWorkspace();
+  const { rendered, react, instance } = await render(IDLE, {
+    workspace: workspace.workspace,
+    fetchImpl: handoffFetch(),
+  });
+  await rendered.handoffButton.props.onClick();
+  await settle();
+  react.rerender(instance);
+  assert.equal(workspace.calls.length, 1, `startSession called ${workspace.calls.length} times`);
+  assert.equal(workspace.calls[0].workspaceId, 'ws-first', 'the workspace id must be the host\'s answer, not a guess');
+});
+
+await check('the prefill carries the original session id', async () => {
+  const workspace = makeWorkspace();
+  const { rendered } = await render(IDLE, {
+    workspace: workspace.workspace,
+    fetchImpl: handoffFetch(),
+  });
+  await rendered.handoffButton.props.onClick();
+  await settle();
+  assert.equal(workspace.calls[0].options.prompt, '交接（s1）', `prompt was ${JSON.stringify(workspace.calls[0]?.options)}`);
+});
+
+await check('a handoff never sends a message by itself', async () => {
+  // The button opens a BLANK with text in it. Sending on the user's behalf would
+  // make the plugin the author of a message nobody typed.
+  const api = makeSessions();
+  const workspace = makeWorkspace();
+  const { rendered } = await render(IDLE, {
+    sessions: api.sessions,
+    workspace: workspace.workspace,
+    fetchImpl: handoffFetch(),
+  });
+  await rendered.handoffButton.props.onClick();
+  await settle();
+  assert.equal(api.calls.prompt.length, 0, 'handoff must not send');
+  assert.equal(workspace.calls.length, 1, 'it must still open the blank');
+});
+
+await check('without a workspace service the button explains itself', async () => {
+  const { rendered, react, instance } = await render(IDLE, {
+    workspace: null,
+    fetchImpl: handoffFetch(),
+  });
+  assert.ok(rendered.handoffButton !== undefined, 'the button must still render');
+  await rendered.handoffButton.props.onClick();
+  await settle();
+  react.rerender(instance);
+  assert.ok(inspect(instance.tree).text.includes('交接用不了'),
+    `expected the explanation, got "${inspect(instance.tree).text}"`);
+});
+
+await check('a session with no workspace still hands off through the shell default', async () => {
+  // An ungrouped session is not in any workspace, so the host answers `null`; the
+  // shell then resolves the target itself. Passing `undefined` must stay valid —
+  // substituting a made-up id would open a blank in the wrong place.
+  const workspace = makeWorkspace();
+  const { rendered } = await render(IDLE, {
+    workspace: workspace.workspace,
+    fetchImpl: handoffFetch({ sessionId: 's1', prompt: '交接（s1）', workspace: null }),
+  });
+  await rendered.handoffButton.props.onClick();
+  await settle();
+  assert.equal(workspace.calls.length, 1, 'startSession must still be called');
+  assert.equal(workspace.calls[0].workspaceId, undefined, 'no workspace means let the shell decide');
 });
 
 console.log(`\n${failures.length === 0 ? 'All' : `${failures.length} FAILED,`} ${passed} client checks ${failures.length === 0 ? 'passed' : ''}.\n`);

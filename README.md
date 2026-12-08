@@ -36,6 +36,7 @@ Host 侧另有一条兜底通路（`POST /resume`，署名 `plugin:dsh-continue-
 | 网络中断（`TRANSPORT` / `TIMEOUT` / 5xx / `fetch failed` …） | ✅ | 链路恢复后重试是安全的 |
 | 本机报过离线时出现的通用错误 | ✅ | 本机确实断过网，这是链路问题而非账号问题 |
 | 上游截断（`max-tokens`，输出超限） | ✅ | 请求本身是成功的，只是没写完 |
+| 回复里漏出原始工具/格式标记（如 `</arg_key></arg_value></tool_call>`） | ✅ | 坏回答，不是账号问题；换一次模型重试可能就好（聚合路由尤其如此） |
 | 上下文超窗（`CONTEXT_WINDOW_EXCEEDED`） | ❌ | 该压缩，硬重试只会再撞墙 |
 | 普通模型/代理错误 | ❌（可开） | AUTH、额度耗尽在本地与断网无法区分，乱重试等于白烧额度 |
 
@@ -43,7 +44,21 @@ Host 侧另有一条兜底通路（`POST /resume`，署名 `plugin:dsh-continue-
 
 **发送前的三重护栏**：Agent 必须 `idle`（运行中投 followup 会烂在收件箱里）、收件箱必须空着、同一会话两次自动续跑之间还有最小间隔。连续自动续跑有次数上限；**人一说话就清零**——包括次数和间隔，因为人接手过之后，下一次失败是新的一轮。
 
-### 4. 宿主重启后自动接上没跑完的会话
+### 4. 聚合路由漏出工具/格式标记时自动请模型重写
+
+用聚合路由时偶尔会路由到垃圾模型，把 `<arg_key>description</arg_value></tool_call>` 这类**工具调用的格式标记当成正文直接吐出来**，用户当场就能看见——这是坏回答，不是报错，宿主会把它当成一次正常的 `assistant/message` 收下，原有链路完全不管。
+
+插件在 `session/event` 上读到助手正文，一旦检测到这类标记（`arg_key` / `arg_value` / `tool_call` / `function_calls` / `invoke` / `tool_response` 等；宿主的 `stripStrayToolMarkup` **不覆盖** `arg_key`/`arg_value`/`tool_call` 单数），就把它记为 `upstream.tool-leak`，按正常自动续跑预算补一句「忽略格式标记、用自然语言重述并接着完成」。聚合路由下这次重试可能落到另一个模型，等于自动换一条干净的路线；不会误伤正常文本，也不改任何署名。
+
+判定要求三条同时成立，缺一不可——这三条都是被真实的误报逼出来的：
+
+1. **先剥掉代码块与行内代码**。回答「泄漏长什么样」时必然要引用那段标记，引用不是泄漏。
+2. **必须出现收尾标签**（`</tool_call>` 这类）。只是在正文里提到 `<arg_key>` 开头不算。
+3. **标记必须占据回复的相当比重**（默认 ≥30%）。垃圾模型的输出几乎整段都是标记；正常解释里夹一个收尾标签不是。
+
+少任何一条，插件都会去「续跑」一个本来正确的回答，然后拿到同样的回答，再续跑——变成一个纠正正确答案的死循环。第 2 条尤其关键：诊断这个 bug 的对话本身就在反复引用这些标记。
+
+### 5. 宿主重启后自动接上没跑完的会话
 
 前三条都要求**会话还活着**（有 agent、有内存里的中断状态）。但如果 DSH 自己被关掉、崩掉、或被杀掉，那个「正在跑」的回合就**什么都没有了**：没有 agent，没有事件，内存状态也随进程一起消失。证据只剩会话日志，而它有两种形态，两种都要接：
 
@@ -67,9 +82,98 @@ Host 侧另有一条兜底通路（`POST /resume`，署名 `plugin:dsh-continue-
 - 判定为中断的会话会先**按老规矩种一个 episode**（复用同一套预算、探测、最小间隔、防连点），再在没有活 agent 时用 `agents.resume({ resumeSessionId })` 唤醒它——这也是宿主自己的崩溃恢复入口，它会顺手把那个没关上的回合补上结尾。
 - **不抢别人的活**：会话已经有 agent 且在跑就跳过（界面可能已经先打开了它）。唤醒失败也不影响别的：episode 已经种下，手动打开那个会话照样会续。
 
+### 没有 agent 的 episode 会被重新打开
+
+「唤醒失败」曾经是**静默的死路**：2026-11-18 那次开机，扫描正确判定出两个 `host.exit` 会话、也种下了 episode，但 `agents.resume` 在挂载那一刻抛错（宿主自己的 `sessionPersistence` 还没接好），于是没有 agent。而没有 agent 就**没有任何事件**——没有回合、没有状态边、没有收件箱变化，`evaluate` 的每个门禁都正确却再也不会被执行，那两个会话一直停着，直到有人手打「继续」。日志里连痕迹都没有：`ctx.logger` 在这台机器上不落盘。
+
+所以现在把「没有 agent」当成一个**要行动**的分支，而不是等待：
+
+- `evaluate` 走到「没有 agent」时调用 `revive()`：用 `agents.resume({ resumeSessionId })` 重新打开会话，**有上限（5 次）、有间隔、串行不叠加**，并且重开成功后立刻回到正常门禁（探测、预算、2 秒冷却都照旧，不存在第二条发送路径）；
+- 心跳会继续重试（`sweep` 不再跳过没有 agent 的会话），所以宿主启动慢一点也能等到；
+- `agent/created` 也会重新评估——GUI 后来打开的那个会话同样能接上；
+- 新的一次中断会把重开次数清零（旧的那 5 次属于另一次中断）；
+- 每次尝试的结果都记在 `/list` 的 `startup` 里：`{ at, done, scanned, resumed, woken, skipped, items: [{ sessionId, reason, allowed, woken, error }], error }`。这是刻意做的可观测性——「扫描到底做了什么」必须能事后从 HTTP 回答，而不是重读代码猜。
+
+### 跑得越久的回合越容易被看见（而不是被跳过）
+
+开机扫描只读日志尾部，而「尾部」曾经是**固定 64 个 zstd 帧**：一边往回解一边累积，解到第一个 `turn/start` 或 `turn/end` 才停。问题是长回合的帧数可以远超 64——2026-11-21 那次实测中，一个跑了几十步的回合，尾部窗口里**一个边界都没有**，`classifyRecovery` 于是答「没事」、扫描直接跳过。
+
+这就是「无法稳定接续」的机制：**回合越长，越会被跳过**，而被跳过的正好是丢了最多工作的那些会话。
+
+现在 `maxFrames` 只是软预算：**没见到边界就不停**，一直往回解到出现边界，或触到硬上限（4096 帧 / 8MB），二者都可在日志里回答「为什么没找到」。同时：
+
+- 往回解是增量的（只判断当前帧里有没有边界），不是每帧重新拼接整个尾巴——后者把加宽后的搜索从毫秒变成两分钟；
+- 「有没有边界」只看每行的**行首**（`{"type":"turn/…`）：助手消息里**提到** `turn/end` 这几个字不算边界。这条是验证过程中实测到的——一个真实会话的最新帧里正好有这种正文，子串匹配把搜索提前一帧掐断，窗口里反而没有边界；
+- 读到坏帧（被杀进程留下的垃圾字节）只跳过、不放弃，连续 64 个坏片才停——"边界在更早处"不该被一个坏帧掩盖；
+- 启动槽位只被**策略真的会续的**判定占用：三个被判为 `error` 的会话（默认 `autoResumeOnError: false` 拒绝）曾经吃光 `startupResumeLimit: 3`，扫描在真正的 `process.exit` 会话之前就停了。策略拒绝的会话仍然种 episode（药丸还在），但不再占预算、也不去唤醒——要不要续跑不能取决于「不可续的日志恰好比它新」。
+
+### 一条测量只授权一次尝试
+
+断网时最糟的不是「没续」，而是**连续重试把预算烧光**：等网络真回来了，`maxAutoResumes` 已经用完，于是永远不再续。所以：
+
+- 自动尝试必须由**一次新的测量**授权（`net.proof` 是单调计数器，不是时间戳——两次探测可以落在同一毫秒，用时间戳当身份会分不清「刚测出来的通」和「已经失败的那次」）；
+- 续跑发出后 `quickFailMs`（30s）内又失败，说明死在链路上而不是被模型拒绝：**这一次的次数归还**，并按 `retryBackoffMs` 指数退避（2s → 60s 封顶）再试；
+- 任何一次**被证明的恢复**（探测假→真、或一个回合正常跑完）会把所有停着的会话预算清零，不只是被分类成 `network.*` 的那些；
+- 一次 `error` 若发生在监测自己刚测到下线的 60 秒内，就按 `network.stream` 处理——**以测量为准，而不是以错误文案为准**。
+
 ---
 
-## 安装
+### 6. 工作快照：把改动按节奏提交成可读的历史
+
+插件还会按改动量自适应地往你指定的仓库提交快照。**默认关闭**，装完不会自己提交；打开入口是「设置 → 工作快照」。
+
+它取代了 `E:\GitAutoManager` 那套 Go 守护进程，只保留三件事：多仓库、自适应间隔、提交信息由模型总结。
+
+**两道门，缺一不可**：
+
+| 门 | 默认 | 为什么 |
+|---|---|---|
+| 改动够多 | ≥ 100 行，**或** ≥ 1 个二进制文件 | 贴图/模型/音频是 0 行，只卡行数会让美术改动永远提交不了 |
+| 静默够久 | 最新改动文件静止 ≥ 90 秒 | Unity 保存场景要十几秒；抢在这之前 `git add -A` 会拿到半个文件 |
+
+**不设规模上限**。测量算的是「上次提交 → 现在」的差异，不是项目总行数。实测 `E:\UnityHub\First` 一个下午 69 个文件、22.9 万行改动（prefab/动画/`.asset` 全是 YAML），任何总量天花板都会让这个仓库永远不被快照。
+
+**节奏**：改动越大间隔越短（10–60 分钟，EMA 平滑）。计算的是「该不该看」，不是「必须提交」。
+
+**提交信息**：统一成 Conventional Commits ——`<type>(<scope>): <摘要>`，下面一条一个改动目录，末尾是 `autosave:` trailer，再下一行是本次提交的提交者。模型可以改写摘要与条目，但 `type` 只能取白名单里的值（不认识的一律折回 `feat`），缺 type 的摘要会被补成 `feat(...)`，日期开头的摘要直接拒绝——这些都由 `normalizeSubject` 兜底，不靠模型自觉。正文与 trailer 永远来自实际 diff。
+
+```
+feat(First): 更新 Assets 等 3 个目录（+120/-7）
+
+- Assets/Scripts: 4 个文件 +100/-5
+- Assets/Prefabs: 2 个文件 +20/-2
+
+autosave: dsh-continue-guard · 2026-12-08T08:00:00.000Z
+提交者: TGL <tgl@example.com> · dsh-continue-guard
+```
+
+提交者身份取自该仓库自己的 `git config user.name/user.email`——工作机和个人机因此各记各的；仓库没配身份就不写这一行，交给 `git commit` 自己决定。
+
+**与 GitAutoManager 共存**：插件用自己的 `autosave-plugin.lock`，提交前先看 `autosave-daemon.lock`——那台守护进程活着就跳过该仓库并在面板写明「GitAutoManager 托管」。**绝不复用那个锁名**：Unity 拉起器读它、超过 24 小时会 `KillQuietly(pid)`，而本插件的 pid 是 DSH 自己。
+
+### 7. 一键交接：在同项目开新会话，把上下文指过去
+
+会话跑久了总要换一个——上下文太长、话题换了、或者想从干净的地方重新开始。**交接**按钮做这件事：在**同一个项目**里新建一个会话，并把 `交接（原会话 id）` 预填进输入框。
+
+它**不发消息**。按钮只打开一个空的会话，文字停在那里等你改或按回车。让插件替你把话发出去，等于让插件成为一条没人打过的消息的作者——那正是这个插件在别处一直拒绝做的事。
+
+两个细节值得说：
+
+- **项目由宿主解析，不由前端猜。** 工作区 id 只存在于 DSH 自己的 `workspace.json` 里（键就是 id，值里带 `sessionIds`），会话本身不带这个字段。所以 `POST /handoff` 拿 `sessionId` 去查，返回 `{ workspace: { id, path, title } }`；查不到（会话还没归到任何工作区）就返回 `null`，前端传 `undefined` 让外壳按当前视图决定。**猜一个 id 会把新会话开进别人的项目里。**
+- **新建走的是侧栏自己的那条路。** `uiWorkspace.startSession(workspaceId, { prompt })` ——和「新建会话」按钮同一个入口，所以拿到的是真会话（有日志、有归档、有侧栏位置），不是插件捏出来的一个壳。
+
+**草稿策略用默认的 `keep`**：输入框是空的就写入，你已经打了字就原样保留。为了填一句话而覆盖用户正在写的内容，这个交换不划算。
+
+
+
+侧栏工作区行的 `⋯` 菜单（重命名 / 在文件夹显示 / 删除工作区）**没有插件扩展位**。核对过宿主客户端：
+
+- `sidebar.workspaces` 下面可注册的位置只有 `session.menu.item`、`session.row.action`、`directoryFlow` 三个，全都属于**会话**行；
+- 工作区行的菜单由 `useWorkspaceAccess` 的固定动词（新建/改名/删除/排序）生成，插件无法往里追加条目。
+
+所以一键加入/移出放在**设置 → 工作快照**里，读的是侧栏渲染的同一份 `$DSH_HOME/storages/workspace.json`——列表与你左侧看到的一致，只是入口换了地方。
+
+
 
 ```bash
 # 从 GitHub 装（推荐）
@@ -107,10 +211,15 @@ dsh plugin add link:./dsh-continue-guard
 | `probeRetries` | `5` | 发送前一次「确认链路」的重试次数（慢，但只在真要发之前跑一次） |
 | `probeBackoffMs` / `probeBackoffMaxMs` | `3000` / `30000` | 上述确认的重试退避基数与上限 |
 | `minResumeGapMs` | `4000` | 两次自动续跑的最小间隔 |
+| `quickFailMs` | `30000` | 续跑发出后这么快就再次失败，说明死在链路上而不是被模型拒绝：这一次的预算归还，并按退避重排 |
+| `retryBackoffMs` / `retryBackoffMaxMs` | `2000` / `60000` | 上面那种「刚发出就挂」的连续次数对应的退避基数与上限（2s、4s、8s… 封顶 60s） |
 | `minResumeDelayMs` | `1200` | `resumeDelayMs` 的下限，防止配成 0 秒连打 |
 | `startupResume` | `true` | 启动时是否扫描近期会话、接上被进程退出打断的回合 |
 | `startupResumeWithinMs` | `86400000` | 只回看这么久以内的会话（默认 1 天） |
 | `startupResumeLimit` | `3` | 一次启动最多自动接起几个会话 |
+| `startupReadyTimeoutMs` | `30000` | 唤醒前最多等预注册表多久；超时也照常唤醒（等死人比早起更糟） |
+| `startupReadyPollMs` | `500` | 等预设注册表时的轮询间隔 |
+| `startupToolWatchdogMs` | `10000` | 唤醒后回读该会话首个请求的工具数；≤2 个就记一条告警（0 关闭） |
 | `pill` / `showReason` | `true` / `true` | 按钮外观；是否把原因写进 hover 提示 |
 | `verbose` | `false` | 排查「为什么没自动继续」时打开 |
 
@@ -132,18 +241,21 @@ dsh plugin add link:./dsh-continue-guard
 
 ## 验证
 
-四道门禁，全部离线可跑，`npm test` 一次跑完（146 项）：
+五道门禁，全部离线可跑，`npm test` 一次跑完（272 项）：
 
 ```bash
-node scripts/verify-host.mjs    # 64 项决策规则 + 启动恢复 + 网络监测（虚拟时钟 + 假 agent）
-node scripts/verify-client.mjs  # 24 项按钮状态机（VM + React 桩 + 假宿主）
-node scripts/verify-bundle.mjs  # 29 项静态接线检查
-node scripts/verify-mount.mjs   # 29 项挂载与端到端投递（假 ctx + 真路由 + 假网络）
+node scripts/verify-host.mjs        # 89 项决策规则 + 启动恢复 + 网络监测（虚拟时钟 + 假 agent）
+node scripts/verify-client.mjs      # 30 项按钮状态机 + 一键交接（VM + React 桩 + 假宿主）
+node scripts/verify-bundle.mjs      # 32 项静态接线检查
+node scripts/verify-mount.mjs       # 43 项挂载与端到端投递（假 ctx + 真路由 + 假网络 + 启动恢复）
+node scripts/verify-autocommit.mjs  # 78 项快照：仓库锁 + 两道门 + 间隔 + 提交信息 + 工作区列表
 ```
 
 外带一道 meta 门禁（`node scripts/check-readme-counts.mjs`，也在 `npm test` 里）：它把上面四个脚本真跑一遍，解析各自实际执行的项数，和本节引用的数字逐个比对，**对不上就转红**。加它是因为这些数字原来是手写的，已经悄悄漂过一次（写着 89、实际 100）——需要人记得更新的数字迟早是错的，而错掉的数字会让整段验证说明看起来像套话，于是真门禁也会被一起忽略。
 
 **`verify-host`——判定规则。**「该续的时候续了、不该续的时候没续」是看界面看不出来的，所以用可以手拨的虚拟时钟和假 agent 把每条决策钉住：正常结束/用户 stop 不算中断；上下文超窗永不自动续；截断会续；探测失败后靠 10 秒巡检重试而不是等一个永远不来的事件；运行中 / 收件箱非空时不投；预算封顶；人说话后预算与间隔一起清零；自己发的消息回声不算人类介入；`turn/start` 结算 episode；连点不双发；手动点击永远可用且不吃自动预算。
+
+尾部读窗那三条也在这里：把一条 `turn/start` 埋进 199 个 `step` 帧之后，断言「64 帧软预算」下判不出来（复现真 bug）、加宽后判得出来；再断言加宽之后**依然只解到边界为止**（不然就是「把整个日志读进内存」的另一个名字）；最后用真正的坏字节（不是被截断的帧——zstd 会把能解的部分解出来，截断造不出失败）钉住「坏帧不能掩盖更早的边界」。这些都是先有真实日志上的 `shortVerdict=null / fullVerdict=process.exit` 对比，才写成断言的。
 
 **`verify-client`——状态机。** 把真实的 `client.js` 塞进 Node VM，配上够用的 React 桩和不带 DOM 的假宿主，逐个状态渲染那颗按钮：每个宿主状态都有非空文案、倒计时不会显示负数、armed 是琥珀色、探测中与等待中必须文案不同、预算耗尽要说明原因、点击会 POST 且成功后要真的回显、同一 tick 连点只发一次、所有请求都是文档相对路径。点击那条路单独钉死：**先走 `beginSubmission` + `prompt`（不再碰 HTTP 路由）**、发出的字来自配置而不是硬编码、被上游**真实拒绝**时如实报告且**绝不**降级重发（否则同一句话发两遍）；只有拿不到 `sessions` 服务时才回落到 `POST /resume`。
 
@@ -153,7 +265,7 @@ node scripts/verify-mount.mjs   # 29 项挂载与端到端投递（假 ctx + 真
 
 > 这些门禁抓到过真 bug，不是装饰：HTTP 4xx 曾被误判成断网、人工介入后最小间隔仍拦住下一次续跑、`onClick` 里漏解构 `setState`（点击成功却抛 `ReferenceError`、成功提示永远不出现）、靠 React state 做连点防护（同一 tick 两下会真发两条）、点击走的是插件署名而不是用户输入（改走真实提交链路后，`beginSubmission` 漏掉会让回显凭空消失）、**HTTP 路由被绑在 `agents` 服务对里**（`agents` 缺席时全部点击返回 404），以及最隐蔽的那个——**启动恢复调服务用错了签名**：`ctx.agents` 是门面，`resume(options)` 只收一个参数，而代码写成 `resume(scope, {...})`，于是 `options` 成了上下文、`resumeSessionId` 变成 `undefined`，在 schema 校验那一层就死掉、连日志都没打开。它让 host / client / bundle 三道门禁**全绿**，因为它们谁都没执行到那一行；是 mount 门禁把假件补成真门面的形状之后才抓住的。
 >
-> 都在代码里修掉，并留下对应断言；每条另做了反向 mutation 验证（把 bug 放回去，确认门禁真的转红，且还原后文件逐字节一致——一个「还原了但没完全还原」的脚本会让下一轮测的是变异体）。当前 `npm run test:mutation` 共 **26 个 mutation 全部被抓到**：client 4 + monitor 9 + startup 10 + readme 3。
+> 都在代码里修掉，并留下对应断言；每条另做了反向 mutation 验证（把 bug 放回去，确认门禁真的转红，且还原后文件逐字节一致——一个「还原了但没完全还原」的脚本会让下一轮测的是变异体）。当前 `npm run test:mutation` 共 **47 个 mutation 全部被抓到**：client 4 + monitor 25 + startup 15 + readme 3。
 >
 > 还有一条同样只在**真实数据**里才看得见：日志尾部是 `{"kind":"interrupted"}` 时，那是**宿主自己**补的收尾标记（`openTurnClosers(events, {kind:'interrupted'})`，`agents.resume` 修复孤儿回合时写的），语义就是「上一轮被打断、而且已经有人替它收了尾」。它原先会落到 `upstream.aborted`——那需要 `autoResumeOnError`（默认关），于是这种会话永远不被接续；更糟的是**它会被永久取消资格**：因为「尝试接续一次」这个动作本身就会写下那个标记，尝试失败之后，之后每一次启动扫描都会把它判成上游中止。现在它按 `host.exit` 处理（启动侧的崩溃指纹），并有一条端到端断言钉住：修好之后，同一个会话**确实被唤醒、而不是只被分类了一次**。
 >
@@ -165,15 +277,29 @@ node scripts/verify-mount.mjs   # 29 项挂载与端到端投递（假 ctx + 真
 
 ```
 index.js            Host：中断判定、续跑预算、探测、HTTP 路由、plugin entry
-client.js           Client：composer 停靠区的按钮（__ModuleLoader__ 懒工厂）
+client.js           Client：composer 停靠区两颗按钮（继续 / 交接）+ 设置页「工作快照」(__ModuleLoader__ 懒工厂)
 cordis.patch.yml    插入插件行 + 全部可调参数
 locale/{zh,en}.json Plugin Manager 显示的标题与描述
 icon.svg            原创图标（断开的环 + 播放楔形）
+lib/
+  harness.js            从宿主二进制解析 @deepseek-ai/*（asar 安全，带本地兜底）
+  autocommit/
+    lock.js             仓库锁 autosave-plugin.lock + GitAutoManager 托管检测
+    git.js              execFile 封装、-z 解析（含重命名）、提交
+    measure.js          HEAD→工作区差异 + 写入静默期
+    interval.js         自适应间隔曲线（10–60 分钟，EMA）
+    decide.js           有序拒绝表 → 提交判定（纯函数）
+    message.js          模板兜底 + 模型改写 + autosave: trailer
+    store.js            storages/dsh-continue-guard/repos.json 原子写
+    workspaces.js       侧栏工作区列表（storages/workspace.json）
+    llm.js              模型目录（与会话选择器同源）+ 一次生成调用
+    engine.js           编排：tick / commitNow / 增删启停 / 设置
 scripts/
-  verify-host.mjs       64 项：中断判定、续跑预算、启动恢复、常驻网络监测（虚拟时钟 + 假 session 日志）
-  verify-client.mjs     24 项：按钮状态机（VM + React 桩 + 假宿主）
-  verify-bundle.mjs     29 项：静态接线 / 注入形状 / 服务调用形状 / 署名红线
-  verify-mount.mjs      29 项：挂载与端到端投递（假 ctx + 真路由 + 假网络 + 启动恢复）
+  verify-host.mjs       89 项：中断判定、续跑预算、启动恢复、常驻网络监测、尾部读窗（虚拟时钟 + 假 session 日志）
+  verify-client.mjs     30 项：按钮状态机 + 一键交接（VM + React 桩 + 假宿主）
+  verify-bundle.mjs     31 项：静态接线 / 注入形状 / 服务调用形状 / 署名红线
+  verify-mount.mjs      43 项：挂载与端到端投递（假 ctx + 真路由 + 假网络 + 启动恢复）
+  verify-autocommit.mjs 69 项：仓库锁、两道门、间隔、提交信息、工作区列表（真临时 git 仓库）
   check-readme-counts.mjs  meta：本文件引用的项数 / 配置表必须与实测一致
   mutate-client.mjs     反向：把缺陷放回去，门禁必须转红
   mutate-monitor.mjs    反向：网络监测的每条判据都要能抓住对应的回归

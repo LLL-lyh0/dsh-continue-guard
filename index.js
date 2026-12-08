@@ -46,8 +46,6 @@
  * `loadHarnessModule` documents for an asar-packed install; each has a local
  * equivalent that keeps the feature working if the lookup fails.
  */
-import { createRequire } from 'node:module';
-import { pathToFileURL } from 'node:url';
 import { randomUUID } from 'node:crypto';
 // Startup recovery reads the on-disk session log. `node:fs` + `node:zlib` are
 // builtins, so they respect the rule above; the log is zstd-compressed in
@@ -56,6 +54,13 @@ import { readFileSync, readdirSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { zstdDecompressSync } from 'node:zlib';
+// The asar-safe ladder for reaching harness packages. Shared with the autocommit
+// half so there is exactly ONE copy of that resolution logic to audit.
+import { loadHarnessModule } from './lib/harness.js';
+// The autocommit half. `node:` builtins only, same rule as this file.
+import { createEngine } from './lib/autocommit/engine.js';
+import { modelCatalog, summarizeCommit } from './lib/autocommit/llm.js';
+import { findWorkspaceForSession, readWorkspaces, workspaceKey } from './lib/autocommit/workspaces.js';
 
 const NS = 'dsh-continue-guard';
 const ROUTE_BASE = '/api/dsh-continue-guard';
@@ -84,6 +89,7 @@ const RESUME_NOTE = Object.freeze({
   'upstream.truncated': '上一轮的回复在输出上限处被截断，任务没有做完。请接着被截断的地方继续完成。',
   'upstream.context-window': '上一轮超出了模型的上下文窗口。请压缩后接着完成未做完的部分。',
   'upstream.aborted': '上一轮提前中断，没有给出结论。请接着完成。',
+  'upstream.tool-leak': '上一轮把工具调用的格式标记当正文输出了。请忽略那段标记，用自然语言重述并接着完成，不要再输出工具调用或格式标记。',
   /**
    * Only the startup scan produces this one. The log's tail turn was never
    * closed, which means the process died while the turn was still running — the
@@ -138,6 +144,18 @@ export const DEFAULTS = Object.freeze({
   netCheckIntervalMs: 10000,
   /** Floor between two auto-resumes of one session, whatever the cause. */
   minResumeGapMs: 4000,
+  /**
+   * How soon after OUR OWN send a new failure still counts as "the resume died on
+   * arrival". Such an attempt is handed back instead of spent: the turn barely got
+   * started, so the thing that failed is the wire, and the attempt says nothing
+   * about the endpoint's health. Without this, a link that was down but answered a
+   * probe burned the whole budget in seconds and the recovery found it empty.
+   */
+  quickFailMs: 30000,
+  /** First hold after a resume died on arrival; doubles per consecutive quick failure. */
+  retryBackoffMs: 2000,
+  /** Ceiling for that hold, so a long outage is re-tried occasionally instead of never. */
+  retryBackoffMaxMs: 60000,
   /** Draw the pill chrome (background + border). Off = a plain button. */
   pill: true,
   /** Append the interruption reason to the button's hover title. */
@@ -153,6 +171,27 @@ export const DEFAULTS = Object.freeze({
   startupResumeWithinMs: 24 * 60 * 60 * 1000,
   /** Most sessions to wake at once. One crash usually leaves one or two. */
   startupResumeLimit: 3,
+  /**
+   * How long to wait for the preset registry to come up before waking anyway.
+   *
+   * The scan runs while the profile's loader rows are still mounting. An agent
+   * created during that window gets an EMPTY tool layer — only plugins that
+   * register in the agent scope (the memory tooling) are in it — and the layer
+   * is never rebuilt: every builtin tool then answers
+   * `Error: unknown tool "<name>"` for the rest of that session's life.
+   * Measured 2026-12-05: boot 12:11:37 → wake 12:11:43 (6 s) → first request
+   * carried 2 tools, and `read`/`pwsh`/`grep` failed from then on.
+   * So the wake waits for the registry instead of a fixed sleep: as soon as the
+   * profile's preset rows are registered, waking is safe again.
+   */
+  startupReadyTimeoutMs: 30000,
+  /** Poll interval while waiting for the preset registry. */
+  startupReadyPollMs: 500,
+  /**
+   * Delay before reading back the woken session's tool count from its log.
+   * 0 disables the watchdog read.
+   */
+  startupToolWatchdogMs: 10000,
 });
 
 /** Non-empty string, else the default. */
@@ -184,6 +223,7 @@ export function normalizeConfig(raw) {
     : [];
   const backoff = num(value.probeBackoffMs, DEFAULTS.probeBackoffMs, 100, 60000);
   const minDelay = num(value.minResumeDelayMs, DEFAULTS.minResumeDelayMs, 0, 60000);
+  const retryBackoff = num(value.retryBackoffMs, DEFAULTS.retryBackoffMs, 100, 60000);
   return {
     enabled: flag(value.enabled, DEFAULTS.enabled),
     text: str(value.text, DEFAULTS.text),
@@ -201,12 +241,18 @@ export function normalizeConfig(raw) {
     // Floor of 2 s so a typo cannot turn the heartbeat into a request flood.
     netCheckIntervalMs: num(value.netCheckIntervalMs, DEFAULTS.netCheckIntervalMs, 2000, 10 * 60 * 1000),
     minResumeGapMs: num(value.minResumeGapMs, DEFAULTS.minResumeGapMs, 0, 60000),
+    quickFailMs: num(value.quickFailMs, DEFAULTS.quickFailMs, 1000, 10 * 60 * 1000),
+    retryBackoffMs: retryBackoff,
+    retryBackoffMaxMs: num(value.retryBackoffMaxMs, DEFAULTS.retryBackoffMaxMs, retryBackoff, 10 * 60 * 1000),
     pill: flag(value.pill, DEFAULTS.pill),
     showReason: flag(value.showReason, DEFAULTS.showReason),
     verbose: flag(value.verbose, DEFAULTS.verbose),
     startupResume: flag(value.startupResume, DEFAULTS.startupResume),
     startupResumeWithinMs: num(value.startupResumeWithinMs, DEFAULTS.startupResumeWithinMs, 60000, 30 * 24 * 60 * 60 * 1000),
     startupResumeLimit: Math.round(num(value.startupResumeLimit, DEFAULTS.startupResumeLimit, 0, 20)),
+    startupReadyTimeoutMs: num(value.startupReadyTimeoutMs, DEFAULTS.startupReadyTimeoutMs, 0, 300000),
+    startupReadyPollMs: num(value.startupReadyPollMs, DEFAULTS.startupReadyPollMs, 50, 5000),
+    startupToolWatchdogMs: num(value.startupToolWatchdogMs, DEFAULTS.startupToolWatchdogMs, 0, 120000),
   };
 }
 
@@ -240,14 +286,69 @@ export const Config = {
     probeBackoffMaxMs: { type: 'number', default: DEFAULTS.probeBackoffMaxMs, description: '重试退避上限（毫秒）。' },
     netCheckIntervalMs: { type: 'number', default: DEFAULTS.netCheckIntervalMs, description: '常驻网络监测间隔（毫秒，默认 10 秒）：无关是否有会话在等待，都按这个节奏探测「能不能上网」。' },
     minResumeGapMs: { type: 'number', default: DEFAULTS.minResumeGapMs, description: '同一会话两次自动续跑之间的最小间隔（毫秒）。' },
+    quickFailMs: { type: 'number', default: DEFAULTS.quickFailMs, description: '续跑发出后多久内再次失败仍算「刚发就死」（毫秒）：这种尝试归还次数，只退避重试。' },
+    retryBackoffMs: { type: 'number', default: DEFAULTS.retryBackoffMs, description: '「刚发就死」后的首次退避（毫秒），连续失败按指数增长到 retryBackoffMaxMs。' },
+    retryBackoffMaxMs: { type: 'number', default: DEFAULTS.retryBackoffMaxMs, description: '「刚发就死」退避上限（毫秒）：链路长时间不通时最多按这个节奏重试。' },
     pill: { type: 'boolean', default: DEFAULTS.pill, description: '是否给按钮画胶囊底/描边；关掉就是一颗朴素按钮。' },
     showReason: { type: 'boolean', default: DEFAULTS.showReason, description: '中断原因写进按钮提示文案（hover 标题）里。' },
     verbose: { type: 'boolean', default: DEFAULTS.verbose, description: '把每次判定与续跑写进宿主日志，排查“为什么没自动继续”时打开。' },
     startupResume: { type: 'boolean', default: DEFAULTS.startupResume, description: '宿主重启后，扫描最近的会话日志，把「进程中途退出」而没跑完的会话自动接上。' },
     startupResumeWithinMs: { type: 'number', default: DEFAULTS.startupResumeWithinMs, description: '启动扫描往前看多久（毫秒，默认 24 小时）。' },
     startupResumeLimit: { type: 'number', default: DEFAULTS.startupResumeLimit, description: '一次启动最多自动接上几个会话（按最后活动时间从新到旧）。' },
+    startupReadyTimeoutMs: { type: 'number', default: DEFAULTS.startupReadyTimeoutMs, description: '等预注册表就绪的上限（毫秒，默认 30000）；超时也照常唤醒，不等死人。' },
+    startupReadyPollMs: { type: 'number', default: DEFAULTS.startupReadyPollMs, description: '等预设注册表时的轮询间隔（毫秒，默认 500）。' },
+    startupToolWatchdogMs: { type: 'number', default: DEFAULTS.startupToolWatchdogMs, description: '唤醒后多久回读该会话日志核对工具数（毫秒，默认 10000；0 关闭）。工具数 ≤2 时记一条告警。' },
   },
 };
+
+// ── Standard-Schema bridge (required by cordis >= 4.1) ──────────────────────
+//
+// cordis 4.1's `resolveConfig()` no longer tolerates a plain descriptor object:
+//
+//   const result = runtime.Config['~standard'].validate(config)
+//
+// Note it does NOT check `Config` being absent (that branch still returns the
+// config unchanged) — it assumes any *present* Config is a Standard Schema. A
+// hand-written `{ type, default, properties }` object therefore throws
+// `TypeError: Cannot read properties of undefined (reading 'validate')` during
+// `Fiber.execute`, i.e. at mount time, and the whole plugin never starts.
+// (That is exactly the `dsh-continue-guard (dsh-continue-guard): TypeError`
+// reported on dsh 0.2.2-rc.1.)
+//
+// `normalizeConfig` above stays the single source of truth: this bridge only
+// wraps it in the `~standard` shape. `validate` must be SYNCHRONOUS — cordis
+// throws `Async config validation is not supported` for a thenable — and it
+// must never report issues, because `normalizeConfig` deliberately coerces
+// rather than rejects (a bad value falls back to its default).
+const configStandard = {
+  '~standard': {
+    version: 1,
+    vendor: 'dsh-continue-guard',
+    validate: (value) => ({ value: normalizeConfig(value) }),
+  },
+};
+
+// Expose the descriptor fields (so a settings form can still render type,
+// default and per-field descriptions) AND the `~standard` bridge (so cordis can
+// validate). Assigning rather than spreading keeps the existing `Config`
+// identity used by anything that already captured a reference.
+Config['~standard'] = configStandard['~standard'];
+if (!Object.prototype.hasOwnProperty.call(Config, 'jsonSchema')) {
+  // Standard Schema consumers that render a form read `jsonSchema`; the
+  // descriptor above is already JSON-Schema-shaped.
+  Config.jsonSchema = {
+    type: 'object',
+    properties: Object.fromEntries(
+      Object.entries(Config.properties).map(([key, spec]) => [
+        key,
+        // `description` and `default` are meaningful here; `items` on the array
+        // field is already JSON-Schema shaped.
+        { ...spec },
+      ]),
+    ),
+    additionalProperties: false,
+  };
+}
 
 // ── interruption classification ─────────────────────────────────────────────
 
@@ -309,6 +410,10 @@ export function classifyInterrupt(event) {
       }
       if (chunk?.replayState?.response?.stopReason === 'length') return 'upstream.truncated';
     }
+    // The turn completed, but the aggregate route picked a model that dumped raw
+    // tool-call markup into its prose. Treat that as a failed turn so the plugin
+    // asks for a clean re-answer (the retry may land on a different model).
+    if (detectToolLeak(assistantTextOf(event))) return 'upstream.tool-leak';
     return null;
   }
 
@@ -451,6 +556,104 @@ export function stopReasonOf(event) {
   return undefined;
 }
 
+/**
+ * Raw tool-call / format markup that a model sometimes emits as PROSE instead of
+ * as a real tool call. The harness's own `stripStrayToolMarkup` covers plural
+ * `<tool_calls>` / `<function_calls>` / `<invoke>`, but NOT the single
+ * `<tool_call>` / `<arg_key>` / `<arg_value>` shape an aggregate route can leak —
+ * those reach the user verbatim (e.g. `<arg_key>description</arg_key><arg_value>…`
+ * `</arg_value></tool_call>`). Catching them here lets the continue plugin ask for
+ * a clean re-answer; on an aggregate route the retry lands on a different model.
+ */
+const TOOL_LEAK_MARKERS = Object.freeze([
+  /<\s*\/?\s*arg_key\b[^>]*>/gi,
+  /<\s*\/?\s*arg_value\b[^>]*>/gi,
+  /<\s*\/?\s*tool_call\b[^>]*>/gi,
+  /<\s*\/?\s*tool_calls\b[^>]*>/gi,
+  /<\s*\/?\s*function_calls\b[^>]*>/gi,
+  /<\s*\/?\s*invoke\b[^>]*>/gi,
+  /<\s*\/?\s*parameter\b[^>]*>/gi,
+  /<\s*\/?\s*tool_response\b[^>]*>/gi,
+]);
+
+/**
+ * A CLOSING tool-ish tag is the tell. A model that merely *mentions* markup —
+ * "the reply leaked `</tool_call>`" — is writing prose about it; the garbage
+ * model emits the structure itself.
+ */
+const TOOL_LEAK_CLOSER = /<\s*\/\s*(?:arg_key|arg_value|tool_call|tool_calls|function_calls|invoke|parameter|tool_response)\s*>/i;
+
+/**
+ * Below this share of the reply, the markup is a citation inside an explanation,
+ * not a leak: a real garbage answer is mostly markup, with almost no prose.
+ * Without the ratio guard the plugin would "resume" its own diagnostic replies
+ * about this very bug — an infinite loop of correcting a correct answer.
+ */
+const TOOL_LEAK_MIN_SHARE = 0.3;
+
+/** Drop fenced blocks and inline code: quoted markup is documentation, not a leak. */
+function stripQuotedCode(text) {
+  return text
+    .replace(/```[\s\S]*?```/g, '')
+    .replace(/~~~[\s\S]*?~~~/g, '')
+    .replace(/`[^`\n]*`/g, '');
+}
+
+/** Pull the prose text out of every shape an `assistant/message` event can carry. */
+export function assistantTextOf(event) {
+  const data = event?.data;
+  if (!data || typeof data !== 'object') return '';
+  const parts = [];
+  const collectContent = (content) => {
+    if (typeof content === 'string') {
+      if (content) parts.push(content);
+      return;
+    }
+    if (!Array.isArray(content)) return;
+    for (const block of content) {
+      if (!block || typeof block !== 'object') continue;
+      if ((block.type === 'text' || block.type === 'output_text') && typeof block.text === 'string') {
+        parts.push(block.text);
+      }
+    }
+  };
+  collectContent(data.message?.content);
+  collectContent(data.content);
+  if (typeof data.text === 'string' && data.text) parts.push(data.text);
+  for (const entry of data.stream ?? []) {
+    const chunk = entry?.chunk ?? entry;
+    if (!chunk || typeof chunk !== 'object') continue;
+    if (typeof chunk.text === 'string') parts.push(chunk.text);
+    if (typeof chunk.content === 'string') parts.push(chunk.content);
+    if (typeof chunk.delta?.text === 'string') parts.push(chunk.delta.text);
+  }
+  return parts.join('\n');
+}
+
+/**
+ * True when assistant prose IS raw tool-call markup, rather than prose that
+ * happens to quote some.
+ *
+ * Three guards, each earned by a false positive that would otherwise turn this
+ * into a loop: (1) fenced/inline code is stripped first, so documenting the bug
+ * is not the bug; (2) a closing tag must appear — prose about markup usually
+ * names the opener only; (3) the surviving markup must dominate the reply, which
+ * is what a garbage model's output actually looks like.
+ */
+export function detectToolLeak(text) {
+  if (typeof text !== 'string' || text.length === 0) return false;
+  const body = stripQuotedCode(text).trim();
+  if (body.length === 0) return false;
+  if (!TOOL_LEAK_CLOSER.test(body)) return false;
+  let markup = 0;
+  for (const re of TOOL_LEAK_MARKERS) {
+    re.lastIndex = 0;
+    for (const match of body.matchAll(re)) markup += match[0].length;
+  }
+  if (markup === 0) return false;
+  return markup / body.length >= TOOL_LEAK_MIN_SHARE;
+}
+
 // ── per-session state ───────────────────────────────────────────────────────
 
 /**
@@ -473,6 +676,28 @@ const INTERVENTION_SOURCE_KINDS = new Set([
  * enough to feel automatic, large enough to be free while genuinely offline.
  */
 const SWEEP_INTERVAL_MS = 10000;
+
+/**
+ * How often the autocommit engine looks at every tracked repository.
+ *
+ * This is the "how often do we ASK", not the commit cadence: each repository
+ * carries its own `nextDueAt`, decided by the adaptive interval, so a 30 s beat
+ * over ten repositories is ten `git status` per half minute and at most one
+ * commit every ten minutes. Raising it only makes the panel staler; lowering it
+ * costs subprocesses.
+ */
+const AUTOCOMMIT_BEAT_MS = 30000;
+
+/**
+ * How many times one episode may ask the host to reopen its session.
+ *
+ * Bounded on purpose: reopening is cheap but not free (it reads and repairs the
+ * log), and an unreopenable session must not turn the heartbeat into a retry
+ * storm. Five attempts spread over the backoff is enough to outlive the boot
+ * sequence — the measured failure was `agents.resume` refusing right after
+ * mount, when the host had not finished wiring its own services.
+ */
+const WAKE_ATTEMPTS = 5;
 
 function sessionIdOf(session) {
   if (typeof session === 'string') return session;
@@ -534,8 +759,17 @@ export async function probeOnce(options) {
           cache: 'no-store',
           signal: AbortSignal.timeout(timeoutMs),
         });
-        // 4xx still proves the wire works — the failure would have thrown.
-        if (typeof response.status === 'number') return { ok: true, url, status: response.status, attempts, ms: now() - startedAt };
+        // 2xx/3xx/4xx prove the wire works — the failure would have thrown.
+        // A 5xx does NOT: a local TLS-terminating accelerator (or a captive
+        // portal) answers with a server error of its own while the real link is
+        // dead, and counting that as "reachable" is what let auto-resume burn its
+        // entire budget during an outage.
+        if (typeof response.status === 'number' && response.status >= 200 && response.status < 500) {
+          return { ok: true, url, status: response.status, attempts, ms: now() - startedAt };
+        }
+        if (typeof response.status === 'number') {
+          lastError = { status: response.status, message: `探测目标返回 ${response.status}（可能是本地代理/门户页）` };
+        }
       } catch (error) {
         lastError = error;
       }
@@ -565,9 +799,12 @@ export async function probeOnce(options) {
  * stopped for minutes. The retry ladder is the right shape for a one-shot
  * verify-before-send; it is the wrong shape for a heartbeat.
  *
- * Any HTTP status counts as reachable: a 4xx/5xx means the wire worked (the
- * failure would have thrown). `AbortSignal.timeout` is what stops a black-holed
- * TCP connection from hanging on the OS timeout (~21 s on Windows).
+ * 2xx/3xx/4xx count as reachable: a 4xx means the wire worked (the failure would
+ * have thrown). A 5xx does NOT — a local TLS-terminating proxy or a captive portal
+ * answers with a server error of its own while the real link is down, and treating
+ * that as "reachable" is what used to burn the auto-resume budget offline.
+ * `AbortSignal.timeout` is what stops a black-holed TCP connection from hanging on
+ * the OS timeout (~21 s on Windows).
  *
  * Zero configured targets is reported as reachable rather than unreachable: the
  * probe is a *gate*, so an unconfigured probe must not wedge the feature shut.
@@ -621,10 +858,21 @@ export async function probeReachable(options = {}) {
       }
       Promise.resolve(request).then(
         (response) => {
-          // A resolved fetch with no status is not evidence of anything.
-          if (typeof response?.status === 'number') {
-            finish({ ok: true, url, status: response.status, attempts: urls.length, ms: now() - startedAt });
-          } else giveUp();
+          // Only a 2xx/3xx/4xx is evidence that the wire works. A resolved fetch
+          // with no status is not evidence of anything, and a 5xx is evidence of
+          // the OPPOSITE here: a local accelerator answers 502/503 while the real
+          // upstream is unreachable, and a captive portal answers its own error
+          // page. Reading either as "reachable" is exactly what let the offline
+          // retry storm burn the whole auto-resume budget (the reported bug).
+          const status = response?.status;
+          if (typeof status === 'number' && status >= 200 && status < 500) {
+            finish({ ok: true, url, status, attempts: urls.length, ms: now() - startedAt });
+          } else {
+            if (typeof status === 'number') {
+              lastError = { status, message: `探测目标返回 ${status}（可能是本地代理/门户页）` };
+            }
+            giveUp();
+          }
         },
         (error) => { lastError = error; giveUp(); },
       );
@@ -704,6 +952,21 @@ function magicOffsets(buf) {
 }
 
 /**
+ * True when these decoded lines contain a real turn boundary event.
+ *
+ * Only the head of the line counts: every event this log holds starts with
+ * `{"type":"…`, so a payload that quotes `"turn/end"` deeper in the JSON is not
+ * a boundary. Getting this wrong is not theoretical — it stopped the tail search
+ * one frame early on a live session whose assistant message mentioned the word.
+ */
+function isTurnBoundaryLine(chunk) {
+  for (const line of chunk) {
+    if (line.startsWith('{"type":"turn/start"') || line.startsWith('{"type":"turn/end"')) return true;
+  }
+  return false;
+}
+
+/**
  * Decode the tail of a multi-frame zstd session log.
  *
  * Reading backwards from the newest frame is what keeps this cheap: a 3 MB log
@@ -720,13 +983,33 @@ function magicOffsets(buf) {
 export function decodeZstdTail(buf, options = {}) {
   const minLines = Number.isFinite(options.minLines) ? options.minLines : 4;
   const maxFrames = Number.isFinite(options.maxFrames) ? options.maxFrames : 64;
+  /**
+   * Absolute frame ceiling, independent of `maxFrames`.
+   *
+   * `maxFrames` is a preference, not a limit: the question this reader answers
+   * is "did the TURN end", and a turn boundary is only in the window if the
+   * turn was short. Measured failure: a session whose last turn had been running
+   * for many steps kept its `turn/start` more than 64 frames back, so the window
+   * held 110 events and ZERO boundaries — `classifyRecovery` then said "nothing
+   * to resume" and the boot scan skipped exactly the sessions that had lost the
+   * most work. The longer the turn, the more reliably it was skipped.
+   */
+  const hardMaxFrames = Number.isFinite(options.hardMaxFrames) ? options.hardMaxFrames : 4096;
+  /**
+   * Byte budget for the widened search, so a pathological log cannot turn the
+   * boot scan into a multi-minute decompression job.
+   */
+  const maxBytes = Number.isFinite(options.maxBytes) ? options.maxBytes : 8 * 1024 * 1024;
   if (!Buffer.isBuffer(buf) || buf.length === 0) return '';
   if (buf.indexOf(ZSTD_MAGIC) === -1) return '';
   const offsets = magicOffsets(buf);
   const parts = [];
   let lines = 0;
   let frames = 0;
-  for (let i = offsets.length - 1; i >= 0 && frames < maxFrames; i -= 1) {
+  let bytes = 0;
+  let boundary = false;
+  let misses = 0;
+  for (let i = offsets.length - 1; i >= 0 && frames < hardMaxFrames && bytes < maxBytes; i -= 1) {
     const start = offsets[i];
     let decoded = null;
     for (let j = i + 1; j <= offsets.length; j += 1) {
@@ -739,13 +1022,33 @@ export function decodeZstdTail(buf, options = {}) {
         /* false positive or truncated frame: widen the window */
       }
     }
-    if (decoded === null) break;
+    if (decoded === null) {
+      // An unreadable slice is either the writer dying mid-frame (the crash this
+      // scan exists for) or a false magic-byte match. Neither is a reason to stop
+      // searching: the boundary we need is usually OLDER, and aborting here would
+      // answer "no interruption" for a log that was cut off mid-turn.
+      misses += 1;
+      if (misses > 64) break;
+      continue;
+    }
     parts.unshift(decoded);
     frames += 1;
-    lines += decoded.split('\n').filter((line) => line.trim() !== '').length;
-    if (lines < minLines) continue;
-    const accumulated = parts.join('');
-    if (accumulated.includes('"turn/start"') || accumulated.includes('"turn/end"')) break;
+    bytes += decoded.length;
+    const chunk = decoded.split('\n');
+    lines += chunk.filter((line) => line.trim() !== '').length;
+    // Incremental, not `parts.join('')` per frame: joining the growing tail on
+    // every iteration is quadratic, which made a widened search take minutes
+    // instead of milliseconds.
+    //
+    // The boundary test reads the line's HEAD (`{"type":"turn/…`), not whether the
+    // text merely mentions it: a tool result or an assistant message that quotes
+    // `turn/end` turned a substring search into a boundary, the search stopped
+    // immediately, and `classifyRecovery` then saw a tail with no boundary at all
+    // and answered "nothing to resume" — the very bug this widening was for.
+    if (boundary === false) boundary = isTurnBoundaryLine(chunk);
+    // Without a boundary the window cannot answer the question, so a spent soft
+    // budget is not a reason to stop — keep widening towards `hardMaxFrames`.
+    if (boundary && (lines >= minLines || frames >= maxFrames)) break;
   }
   return parts.join('');
 }
@@ -929,7 +1232,20 @@ export async function recoverInterruptedSessions(deps = {}) {
   const readTail = deps.readTail ?? readSessionLogTail;
   const resolveAgent = deps.resolveAgent ?? (() => undefined);
   const wake = deps.wake;
-  const summary = { scanned: 0, resumed: 0, woken: 0, skipped: [] };
+  /** Injectable so the readiness gate and the watchdog are testable off the clock. */
+  const sleep = typeof deps.sleep === 'function'
+    ? deps.sleep
+    : (ms) => new Promise((resolve) => setTimeout(resolve, Math.max(0, ms)));
+  /**
+   * Gate that must pass before a wake. In production it waits for the preset
+   * registry, because waking before the preset's rows are mounted produces an
+   * agent whose tool layer is empty forever (see `startupWakeDelayMs`).
+   * Fail-open by contract: recovery is a convenience, never a boot dependency.
+   */
+  const isReady = deps.isReady;
+  /** Reads the woken session's tool count back from its log; observation only. */
+  const watchTools = deps.watchTools;
+  const summary = { scanned: 0, resumed: 0, woken: 0, skipped: [], items: [] };
   if (core === undefined || core === null) return summary;
   // Startup recovery is an automatic resume, so it obeys the auto-resume switch.
   if (config.startupResume !== true || config.autoResume !== true) return summary;
@@ -957,7 +1273,31 @@ export async function recoverInterruptedSessions(deps = {}) {
       verdict = null;
     }
     if (verdict === null) continue;
-    summary.resumed += 1;
+    /**
+     * Only a recovery the POLICY would actually attempt may consume a slot.
+     *
+     * `resumed` used to count every verdict, and the loop breaks on
+     * `resumed >= startupResumeLimit`. Measured on this machine: the three
+     * newest verdicts were all `error` (a harness bug and a model-switch
+     * compaction failure), policy refuses those with the default
+     * `autoResumeOnError: false`, so they burned all three slots and the scan
+     * stopped before reaching the sessions that would have resumed. Whether a
+     * crashed session continued therefore depended on how many
+     * un-resumable-looking logs happened to be newer than it.
+     */
+    const counted = typeof core.reasonAllowed === 'function' ? core.reasonAllowed(verdict.reason) === true : true;
+    if (counted) summary.resumed += 1;
+    /**
+     * One record per recovered episode, carrying what actually happened next.
+     *
+     * This exists because the failure it was written for was invisible: the scan
+     * ran, classified and seeded, `agents.resume` threw, and the only trace was a
+     * `ctx.logger.info` line that this host never persists. "Did the boot scan do
+     * its job" has to be answerable from `/list` afterwards, not by re-reading
+     * code and guessing.
+     */
+    const item = { sessionId: entry.sessionId, reason: verdict.reason, allowed: counted, woken: false, error: null };
+    summary.items.push(item);
     // Seed the episode BEFORE waking: the delay, budget, probe and gap rules are
     // already implemented there, so recovery reuses them instead of inventing a
     // second, subtly different send path.
@@ -969,15 +1309,53 @@ export async function recoverInterruptedSessions(deps = {}) {
     if (log !== undefined && (config.verbose === true || verdict.reason === 'process.exit')) {
       log.info(`${NS}: 启动恢复 ${entry.sessionId}（${verdict.reason}，最后活动 ${new Date(entry.mtimeMs).toISOString()}）`);
     }
-    if (agent !== undefined && agent !== null) continue;
-    if (typeof wake !== 'function') continue;
+    if (agent !== undefined && agent !== null) {
+      item.error = 'already-owned';
+      continue;
+    }
+    // A refused episode keeps its pill and nothing else: reopening a session the
+    // policy will never send to would cost a background agent and a second chance
+    // to race the person using it, without ever producing a resume.
+    if (counted !== true) {
+      item.error = 'policy';
+      continue;
+    }
+    if (typeof wake !== 'function') {
+      item.error = 'no-wake';
+      continue;
+    }
+    if (typeof isReady === 'function') {
+      // Never let the gate itself abort a recovery that was already classified.
+      try { await isReady(entry); } catch { /* fail-open */ }
+    }
     try {
       await wake(entry.sessionId);
       summary.woken += 1;
+      item.woken = true;
+      if (typeof watchTools === 'function') {
+        // The failure this watches for is silent: the session runs, the model
+        // answers, and every tool call says "unknown tool". Reading the tool
+        // count back is the only way to tell it from a healthy resume.
+        try {
+          const report = await watchTools(entry);
+          if (report !== null && report !== undefined) {
+            item.tools = report.tools;
+            item.toolWarning = report.warning ?? null;
+            if (report.warning !== null && report.warning !== undefined) {
+              log?.warn?.(`${NS}: ${entry.sessionId} ${report.warning}`);
+            }
+          }
+        } catch { /* an observation must never fail a recovery */ }
+      }
     } catch (error) {
       // A session that cannot be reopened still keeps its seeded episode, so
-      // opening it by hand later still resumes it.
+      // opening it by hand later still resumes it. The retry is already owned by
+      // the scheduler: seeding the episode went through `evaluate`, which asks
+      // `revive` for exactly this case and keeps asking on its own schedule — so
+      // a second request from here would be a duplicate (and would reopen sessions
+      // the policy refuses, which is worse than a duplicate).
       summary.skipped.push(entry.sessionId);
+      item.error = String(error?.message ?? error);
       if (log !== undefined) log.info(`${NS}: 无法唤醒 ${entry.sessionId}：${error?.message ?? error}`);
     }
   }
@@ -999,6 +1377,12 @@ export class LoopResumeScheduler {
     this.log = options.log ?? { info() {}, warn() {} };
     /** @type {(id: string) => any} */
     this.resolveAgent = options.resolveAgent;
+    /**
+     * Reopen a session that has no live agent — `agents.resume({resumeSessionId})`
+     * in production. Optional: without it the plugin still resumes sessions that
+     * are already open, and a closed one simply keeps its episode.
+     */
+    this.wake = options.wake;
     this.sessions = new Map();
     this.pending = new Set();
     this.disposed = false;
@@ -1016,11 +1400,21 @@ export class LoopResumeScheduler {
      * `reachable: null` means "not measured yet", which is deliberately distinct
      * from `false` ("measured, and it is down") so the first check is a real edge.
      */
-    this.net = { reachable: null, at: 0, via: null, detail: null, checks: 0, failures: 0 };
+    this.net = { reachable: null, at: 0, via: null, detail: null, checks: 0, failures: 0, downAt: 0, proof: 0 };
     /** In-flight check, shared by every caller (see `checkNetwork`). */
     this.netChecking = null;
     /** In-flight probe pass shared by every session (see `runProbe`). */
     this.probePass = undefined;
+    /**
+     * The boot scan's outcome, published as soon as the scan starts and replaced
+     * with the real summary when it finishes (see `apply`).
+     *
+     * It lives on the scheduler because this host persists no plugin logs, so a
+     * silent failure here is otherwise unrecoverable after the fact: "the scan
+     * ran, classified two sessions, could not reopen either" was known only to a
+     * logger nobody can read.
+     */
+    this.startup = null;
   }
 
   state(sessionId) {
@@ -1030,6 +1424,39 @@ export class LoopResumeScheduler {
         stopped: false, reason: null, detail: null, episodeSeq: null,
         attempts: 0, armed: false, resumeAt: 0, probing: false, lastResumeAt: 0,
         lastError: null, timer: null,
+        /**
+         * The network measurement that authorised the last attempt (`net.proof`).
+         *
+         * An attempt must rest on evidence that did NOT exist when the previous
+         * attempt failed. `lastProbeFresh()` alone only asks "was there a recent
+         * success", so a single lucky answer — a captive portal, an accelerator
+         * serving its own page, a reachable second target while the model host is
+         * dead — authorised attempt after attempt until the budget ran out.
+         *
+         * A monotone counter, not `net.at`: two checks can share a millisecond.
+         */
+        attemptProof: null,
+        /** When the last resume was actually delivered (successful send only). */
+        lastDeliveryAt: 0,
+        /** Consecutive resumes that died inside `quickFailMs`; drives the backoff. */
+        failStreak: 0,
+        /** No attempt before this timestamp: the hold after a quick failure. */
+        retryNotBefore: 0,
+        /**
+         * Reopening attempts for a session nothing is driving.
+         *
+         * An episode on a session with no agent has no turn to watch, so no
+         * `agent/status` edge can ever arrive: the state machine is sound but
+         * unreachable, and the session sits stopped forever. That is a measured
+         * production failure — after a host restart the startup scan classified
+         * and seeded two sessions, `agents.resume` failed (the host is still
+         * wired up at mount time), and nothing ever tried again, so both stayed
+         * dead until a person typed 「继续」 by hand.
+         */
+        wakeAt: 0,
+        wakeTries: 0,
+        wakeError: null,
+        reviving: false,
         /**
          * Whether THIS MACHINE reported itself offline at the moment the episode
          * started. It is the discriminator the manual-stop rule needs: a genuine
@@ -1049,11 +1476,44 @@ export class LoopResumeScheduler {
     if (this.disposed) return;
     const state = this.state(sessionId);
     if (state.episodeSeq !== null && seq !== undefined && seq === state.episodeSeq) return;
+    // ── did the resume we just sent die on arrival? ───────────────────────────
+    // `lastDeliveryAt` is stamped only on a successful send, so this compares the
+    // new failure against OUR OWN attempt. A turn that dies inside `quickFailMs`
+    // never had a fair chance: what failed is the wire, and the attempt says
+    // nothing about the endpoint's health.
+    //
+    // This is the fix for 「明明断网，仍然连续进行重试，耗尽次数，然后再重新联网时
+    // 因为次数耗尽导致无法接续」. Two things were wrong. The budget was spent on
+    // attempts that could not work (a down link that still answered a probe); and
+    // once spent it stayed spent, because only a human or a proven recovery cleared
+    // it. So: hand the attempt back, and hold the next one with a doubling backoff,
+    // which also stops the retry storm itself. The hold matters as much as the
+    // refund — a link that keeps answering a probe must not be hammered every 2 s.
+    const quickFail = state.lastDeliveryAt > 0
+      && this.now() - state.lastDeliveryAt <= this.config.quickFailMs;
+    const networkCaused = typeof reason === 'string' && reason.startsWith('network.');
+    if (quickFail && networkCaused) {
+      if (state.attempts > 0) state.attempts -= 1;
+      state.failStreak += 1;
+      const hold = this.retryBackoff(state.failStreak);
+      state.retryNotBefore = this.now() + hold;
+      this.log.warn(`${NS}: ${sessionId} 续跑刚发出就又失败（${detail?.message ?? reason}），归还本次次数，${hold}ms 后再试`);
+    } else if (state.failStreak > 0) {
+      // It failed late (or for a reason that is not the link), so the wire did carry
+      // a turn for a while: the strike series is over.
+      state.failStreak = 0;
+      state.retryNotBefore = 0;
+    }
     state.stopped = true;
     state.reason = reason;
     state.detail = detail ?? null;
     state.episodeSeq = seq ?? null;
     state.armed = false;
+    // A NEW episode earns a fresh set of reopen attempts: the previous ones were
+    // spent on a different interruption, and a session that could not be reopened
+    // five minutes ago may be reopenable now.
+    state.wakeTries = 0;
+    state.wakeAt = 0;
     if (state.timer !== null) { this.clearTimeout(state.timer); state.timer = null; }
     if (this.config.verbose) this.log.info(`${NS}: ${sessionId} 记录中断 ${reason}${detail?.message ? `（${detail.message}）` : ''}`);
     // A transport-shaped failure is first-hand evidence that the link may be down
@@ -1082,6 +1542,10 @@ export class LoopResumeScheduler {
     // the next failure is a new episode and must not inherit that suspicion.
     state.attempts = 0;
     state.lastResumeAt = 0;
+    // The hold from "the resume died on arrival" is part of the same suspicion:
+    // a human has now spoken, so the next failure must not inherit it either.
+    state.failStreak = 0;
+    state.retryNotBefore = 0;
   }
 
   clearEpisode(sessionId, why) {
@@ -1142,6 +1606,40 @@ export class LoopResumeScheduler {
     return this.now() - hint.at <= withinMs;
   }
 
+  /**
+   * Did the standing monitor MEASURE the link down recently enough to explain a
+   * failure?
+   *
+   * This is the host-side twin of {@link browserWasOffline}, and on this machine it
+   * is the more reliable one: the browser hint lives in a page that may be closed
+   * (it is stamped as `false` on mount) whereas the monitor keeps sampling every
+   * `netCheckIntervalMs` from a Node process that is always there.
+   *
+   * The window is deliberately wider than one heartbeat: a turn that died during
+   * an outage can be recorded by the harness up to ~36 s after its last retry, and
+   * a link that comes back in between must not erase the evidence. Without this
+   * correlation those failures stayed `error`, needed `autoResumeOnError`, and — the
+   * reported second half — never got their budget back on recovery.
+   */
+  linkWasDownWithin(withinMs = 60000) {
+    const at = this.net?.downAt ?? 0;
+    return Number.isFinite(at) && at > 0 && this.now() - at <= withinMs;
+  }
+
+  /**
+   * Hold after `streak` consecutive resumes that died on arrival.
+   *
+   * Exponential, not linear: the point is that a link which keeps answering a probe
+   * while being unable to carry a turn gets progressively less of our attention,
+   * down to one attempt a minute at the ceiling. Never zero — an immediate retry is
+   * exactly the storm the budget used to absorb by running out.
+   */
+  retryBackoff(streak) {
+    const config = this.config;
+    const step = Math.min(Math.max(streak, 1) - 1, 16);
+    return Math.min(config.retryBackoffMs * 2 ** step, config.retryBackoffMaxMs);
+  }
+
   onNetworkDown(source) {
     if (this.networkDown) return;
     this.networkDown = true;
@@ -1157,19 +1655,62 @@ export class LoopResumeScheduler {
     // the link is back, discarded, with the session left stopped forever. This is
     // the reported bug ("WiFi reconnects, session never continues").
     //
-    // The edge is still only a hint, so it trims the wait rather than replacing
-    // the send-time checks: `evaluate()` re-runs every gate, and `deliverResume`
-    // still re-checks the probe before sending.
+    // The edge is a TRIGGER, not evidence. `navigator.onLine` only says "an
+    // interface is up" — a captive portal or a routed-nowhere VPN still reports
+    // online (README "浏览器事件只作触发器"). This used to stamp
+    // `lastProbe.ok = true` as a hint, which satisfied the send-time freshness
+    // gate and let a resume fire while the wire was still dead, so a false alarm
+    // burned a budget slot. Ask the real probe instead: its `false -> true` edge
+    // wakes the waiting sessions, and its verdict is the only thing that may
+    // authorise a send.
     const wasDown = this.networkDown === true;
     this.networkDown = false;
-    // Freshness is what lets an armed send leave immediately instead of paying a
-    // whole probe pass first. Marking the hint as `via` the source keeps it
-    // distinguishable from a real outbound probe in the state snapshot.
-    this.lastProbe = { at: this.now(), ok: true, via: source, hint: true };
-    if (wasDown) this.log.info(`${NS}: 网络已恢复（${source}）`);
+    if (wasDown) this.log.info(`${NS}: 网络收到恢复提示（${source}），交由真实探测确认`);
     if (!this.config.autoResume) return;
-    for (const sessionId of [...this.sessions.keys()]) {
-      this.evaluate(sessionId, `recovered:${source}`);
+    void this.checkNetwork(`recovered:${source}`).then((net) => {
+      if (this.disposed || !this.config.autoResume) return;
+      if (net?.reachable !== true) return;
+      this.wakeWaitingSessions(`recovered:${source}`);
+    });
+  }
+
+  /**
+   * Everything that may happen ONLY once the link is proven up: hand the
+   * auto-resume budget back to network-caused episodes, then re-run every gate.
+   *
+   * The budget is a rate limit, not a lifetime sentence. `maxAutoResumes` exists
+   * to stop a retry storm against a genuinely broken endpoint; but an outage that
+   * happened to burn all three attempts left the session un-resumable forever,
+   * because only a human/goal intervention reset `attempts`. So a WiFi drop of a
+   * minute could silently disable auto-resume for the rest of the day. Refilling
+   * on a PROVEN recovery is the fix: the earlier attempts were spent against a
+   * dead wire and say nothing about the endpoint's health.
+   *
+   * `lastResumeAt` is deliberately left alone — `minResumeGapMs` must keep
+   * spacing sends apart, or a flapping link could fire twice in the same second.
+   */
+  wakeWaitingSessions(why) {
+    if (this.disposed || !this.config.autoResume) return;
+    for (const [sessionId, state] of this.sessions) {
+      /**
+       * EVERY waiting session gets its budget back — not only the ones whose
+       * episode happened to be classified `network.*`.
+       *
+       * An outage explains any episode that was in flight while it lasted: the
+       * provider reports a WiFi drop as a generic error ("Provider finish_reason:
+       * error"), as a 502 from a tunnel, as an empty response, or as the harness's
+       * own `interrupted` closer. Keying the refund on the classification therefore
+       * left the reported case unfixed twice over: the retries were spent against a
+       * dead link, and the one path that could refill them refused because the last
+       * episode did not say "network". The budget is a storm brake, not a verdict
+       * on the session; a proven recovery voids it unconditionally.
+       */
+      if (state.stopped) state.attempts = 0;
+      // A recovery is first-hand proof the wire works, so any hold built on the
+      // previous dead link is obsolete too.
+      state.failStreak = 0;
+      state.retryNotBefore = 0;
+      this.evaluate(sessionId, why);
     }
   }
 
@@ -1210,6 +1751,11 @@ export class LoopResumeScheduler {
     );
     const reachable = result?.ok === true;
     this.net.checks += 1;
+    // Monotone id for "this is a new piece of evidence". A timestamp cannot serve
+    // that purpose: two checks can land in the same millisecond (the clock is
+    // coarse, and a fast probe answers inside one tick), which would make a fresh
+    // measurement indistinguishable from the one that already failed.
+    this.net.proof += 1;
     this.net.at = this.now();
     this.net.via = `probe:${trigger}`;
     this.net.reachable = reachable;
@@ -1224,16 +1770,19 @@ export class LoopResumeScheduler {
       if (this.networkDown) this.log.info(`${NS}: 网络已恢复（探针 ${result?.url ?? ''}）`);
       this.networkDown = false;
       // Only a CHANGE wakes sessions, and the wake is inline rather than through
-      // `onNetworkRecovered`: that helper stamps `lastProbe` as a mere hint, which
-      // would throw away the real probe result just measured. A steady 10 s tick of
-      // `evaluate` would also be redundant with the sweep.
-      if (wasReachable !== true && this.config.autoResume) {
-        for (const sessionId of [...this.sessions.keys()]) this.evaluate(sessionId, `net:${trigger}`);
-      }
+      // `onNetworkRecovered`: that helper asks for ANOTHER probe, which would
+      // throw away the real result just measured. A steady 10 s tick of `evaluate`
+      // would also be redundant with the sweep.
+      if (wasReachable !== true) this.wakeWaitingSessions(`net:${trigger}`);
     } else {
       // `net.reachable` before this line is the previous state, so the log line
       // fires on the edge only.
       this.networkDown = true;
+      // Watermark for "the link was measured down at this moment". A failure can
+      // surface well after the drop (the harness's own retry ladder spans 15–159 s
+      // before it records a turn/end), so the episode's own text is not enough to
+      // attribute it; the nearest measurement in time is.
+      this.net.downAt = this.now();
       if (wasReachable === true) {
         this.log.warn(`${NS}: 网络不可达（${this.net.detail}），自动续跑挂起`);
       }
@@ -1260,6 +1809,7 @@ export class LoopResumeScheduler {
     if (this.disposed) return this.net;
     const wasReachable = this.net.reachable;
     this.net.checks += 1;
+    this.net.proof += 1;
     this.net.at = this.now();
     this.net.via = `witness:${source}`;
     this.net.reachable = true;
@@ -1267,7 +1817,11 @@ export class LoopResumeScheduler {
     this.lastProbe = { at: this.now(), ok: true, via: `witness:${source}`, hint: true };
     if (this.networkDown) this.log.info(`${NS}: 网络已恢复（${source} 成功完成，说明链路通）`);
     this.networkDown = false;
-    if (wasReachable !== true) this.onNetworkRecovered(`witness:${source}`);
+    // Wake directly instead of going through `onNetworkRecovered`: the witness IS
+    // first-hand proof, and asking for another probe here could overwrite it with
+    // a failed one (the accelerator-with-its-own-CA case) and re-break exactly the
+    // safety net this method exists for.
+    if (wasReachable !== true) this.wakeWaitingSessions(`witness:${source}`);
     return this.net;
   }
 
@@ -1284,6 +1838,54 @@ export class LoopResumeScheduler {
     return this.deliverResume(sessionId, 'manual');
   }
 
+  /**
+   * Ask the host to reopen a session that has an episode but no agent.
+   *
+   * Why this exists: every other edge in the scheduler is an EVENT — a turn end,
+   * an idle status, an inbox insert, a probe edge — and each of them is emitted
+   * by a live agent. A session whose agent is gone emits nothing at all, so the
+   * gates could be perfectly correct and still never run: the episode is
+   * unreachable rather than misjudged. Measured on this machine: after a host
+   * restart the startup scan classified two interrupted sessions, seeded the
+   * episodes, called `agents.resume` — which threw, because at mount time the
+   * host had not finished wiring its own services — and then nothing ever asked
+   * again. Both sessions sat stopped until a person typed 「继续」 by hand.
+   *
+   * The retry is bounded and spaced (`WAKE_ATTEMPTS`, `retryBackoffMs`) so an
+   * unopenable session costs five reads, not one per heartbeat, and a NEW
+   * episode resets the counter.
+   */
+  revive(sessionId, why = 'evaluate') {
+    if (this.disposed) return;
+    const wake = this.wake;
+    if (typeof wake !== 'function') return;
+    const state = this.state(sessionId);
+    if (!state.stopped || state.reviving) return;
+    if (state.wakeTries >= WAKE_ATTEMPTS) return;
+    if (this.now() < state.wakeAt) return;
+    state.reviving = true;
+    state.wakeTries += 1;
+    // Space the attempts like any other retry: immediate when the first boot
+    // attempt failed, then 2 s, 4 s, 8 s — long enough for a host that is still
+    // starting up to finish, short enough to feel automatic.
+    state.wakeAt = this.now() + Math.min(this.config.retryBackoffMs * state.wakeTries, this.config.retryBackoffMaxMs);
+    Promise.resolve()
+      .then(() => wake(sessionId, why))
+      .then(() => {
+        state.wakeError = null;
+      })
+      .catch((error) => {
+        state.wakeError = { at: this.now(), message: String(error?.message ?? error) };
+        this.log.warn(`${NS}: ${sessionId} 重新打开会话失败（${state.wakeError.message}），稍后重试`);
+      })
+      .then(() => {
+        state.reviving = false;
+        // Whether it worked or not, re-examine: on success the agent exists and
+        // the normal gates take over; on failure `wakeAt` holds the next attempt.
+        if (state.stopped) this.evaluate(sessionId, `revive:${why}`);
+      });
+  }
+
   evaluate(sessionId, trigger) {
     const config = this.config;
     const state = this.state(sessionId);
@@ -1292,7 +1894,12 @@ export class LoopResumeScheduler {
     if (!this.reasonAllowed(state.reason)) return;
     if (state.attempts >= config.maxAutoResumes) return;
     const agent = this.resolveAgent(sessionId);
-    if (agent === undefined || agent === null) return;
+    if (agent === undefined || agent === null) {
+      // Nothing is driving this session, so no edge will ever re-examine it:
+      // this is the one branch that has to ACT rather than wait.
+      this.revive(sessionId, trigger);
+      return;
+    }
     if (String(agent.status ?? '').toLowerCase() !== 'idle') return;
     if (inboxHasPending(agent.inbox)) return;
     const elapsed = this.now() - state.lastResumeAt;
@@ -1308,6 +1915,18 @@ export class LoopResumeScheduler {
       void this.runProbe(sessionId);
       return;
     }
+    // A retry needs NEW evidence, not the same measurement that already failed once.
+    // `net.proof` counts completed measurements and moves only when one really
+    // finishes, so this both forbids "same lucky answer, second attempt" and spaces
+    // retries by the heartbeat. It is a counter rather than `net.at` because two
+    // checks can share a millisecond, and then the fresh answer would look like the
+    // stale one it is supposed to outrank.
+    if (state.attemptProof !== null && state.attemptProof === this.net.proof) return;
+    // Hold after a resume died on arrival. Deliberately NOT waived by a probe
+    // success above: that is the very answer that lied. Only first-hand proof —
+    // a `false -> true` edge, a completed turn, or a human — clears it, and all
+    // three go through `wakeWaitingSessions` / `observeInput`.
+    if (state.retryNotBefore > this.now()) return;
     this.arm(sessionId, config.resumeDelayMs, trigger);
   }
 
@@ -1325,7 +1944,19 @@ export class LoopResumeScheduler {
       if (state === undefined || !state.stopped || state.armed) continue;
       if (!this.reasonAllowed(state.reason)) continue;
       if (state.attempts >= this.config.maxAutoResumes) continue;
-      if (this.resolveAgent(sessionId) == null) continue;
+      // Same two gates as `evaluate`, mirrored here so a held session is not counted
+      // as "examined" — a sweep that silently skipped everything is this plugin's
+      // oldest bug shape, and the count exists to make that visible.
+      if (state.retryNotBefore > this.now()) continue;
+      if (state.attemptProof !== null && state.attemptProof === this.net.proof) continue;
+      // A session with no agent is NOT skipped any more: there is no turn to wait
+      // for, so this sweep is the only timer that can reopen it (`evaluate` calls
+      // `revive`). It is excluded from `examined` because that count exists to
+      // catch a sweep which silently skipped work; reopening is separate work.
+      if (this.resolveAgent(sessionId) == null) {
+        this.evaluate(sessionId, 'sweep');
+        continue;
+      }
       examined += 1;
       this.evaluate(sessionId, 'sweep');
     }
@@ -1335,6 +1966,10 @@ export class LoopResumeScheduler {
   reasonAllowed(reason) {
     if (reason === null || reason === undefined) return false;
     if (reason === 'upstream.context-window') return false;
+    // A tool-markup leak is a recoverable bad answer, not an account/network
+    // problem: one clean re-answer is safe and on an aggregate route may pick a
+    // different model. It stays inside the normal auto budget.
+    if (reason === 'upstream.tool-leak') return true;
     if (reason.startsWith('network.')) return true;
     if (reason === 'upstream.truncated') return this.config.resumeOnTruncation;
     if (reason === 'error') return this.config.autoResumeOnError;
@@ -1386,8 +2021,16 @@ export class LoopResumeScheduler {
   arm(sessionId, delayMs, trigger) {
     const state = this.state(sessionId);
     if (this.disposed || state.armed || !state.stopped) return;
+    // Single choke point for the hold after a resume died on arrival. `runProbe`
+    // arms directly once its own check passes, so a gate placed only in `evaluate`
+    // could be bypassed by a stale probe — exactly when the hold matters most (the
+    // pre-send check is only trusted for 15 s, while the hold can be a minute).
+    if (state.retryNotBefore > this.now()) return;
     state.armed = true;
     state.resumeAt = this.now() + delayMs;
+    // Pin the measurement this attempt rests on, so the next attempt cannot reuse
+    // it as if it were fresh evidence (see the gate in `evaluate`).
+    state.attemptProof = this.net.proof;
     state.lastError = null;
     if (state.timer !== null) this.clearTimeout(state.timer);
     state.timer = this.setTimeout(() => {
@@ -1410,7 +2053,12 @@ export class LoopResumeScheduler {
     if (this.pending.has(sessionId)) return { ok: false, status: 'in-flight', sessionId };
     const agent = this.resolveAgent(sessionId);
     if (agent === undefined || agent === null) {
-      state.lastError = { at: this.now(), message: '这个会话当前没有运行的 Agent，请在界面里重新打开它' };
+      state.lastError = { at: this.now(), message: '这个会话当前没有运行的 Agent，正在尝试重新打开' };
+      // Reopening is the difference between "closed" and "dead": the user's case
+      // 「宿主重启后接着跑」 always starts here, because a session from a previous
+      // process has no agent until somebody reopens it. This used to return a
+      // message the user had to act on.
+      this.revive(sessionId, `deliver:${trigger}`);
       return { ok: false, status: 'no-agent', sessionId, reason: state.reason };
     }
     if (trigger !== 'manual') {
@@ -1448,6 +2096,9 @@ export class LoopResumeScheduler {
     } finally {
       this.pending.delete(sessionId);
     }
+    // Stamped only on a successful send, so `observeInterrupt` can tell "the resume
+    // we just sent died" from "this session had an older failure".
+    state.lastDeliveryAt = this.now();
     // Optimistic: the next turn/start clears the episode. If the loop never
     // woke, the idle re-evaluation arms again within the budget.
     if (this.config.verbose || trigger === 'manual') {
@@ -1477,6 +2128,12 @@ export class LoopResumeScheduler {
       inFlight: this.pending.has(sessionId),
       attempts: state?.attempts ?? 0,
       maxAutoResumes: config.maxAutoResumes,
+      /**
+       * The retry-hold state, so the pill can say "退避中，N 秒后再试" instead of
+       * looking idle while it is deliberately waiting.
+       */
+      failStreak: state?.failStreak ?? 0,
+      retryAt: state?.retryNotBefore ?? 0,
       autoResume: config.autoResume,
       autoAllowed: config.autoResume && this.reasonAllowed(state?.reason ?? null),
       text: config.text,
@@ -1484,6 +2141,13 @@ export class LoopResumeScheduler {
       showReason: config.showReason,
       lastError: state?.lastError ?? null,
       hasAgent: this.resolveAgent(sessionId) != null,
+      /**
+       * Reopen attempts for a session with no agent, so a reader can tell "waiting
+       * for a turn to end" from "nothing is driving this session at all".
+       */
+      wakeTries: state?.wakeTries ?? 0,
+      wakeAt: state?.wakeAt ?? 0,
+      wakeError: state?.wakeError ?? null,
       now: this.now(),
     };
   }
@@ -1619,50 +2283,11 @@ async function readBody(req, limit = 64 * 1024) {
 }
 
 // ── harness module access ───────────────────────────────────────────────────
-
-/** Cache for the lazily reached harness modules; `null` means "tried and failed". */
-const harnessModules = new Map();
-
-/**
- * Load one `@deepseek-ai/*` module from the *harness*, not from this file.
- *
- * Why not a bare import: a `link:`-installed bundle resolves from the workspace,
- * which has no harness packages (see the module header). Why not import it from
- * the profile either: the profile only carries the few packages its own bundles
- * happen to hoist. `createRequire(process.execPath)` anchors resolution at the
- * running harness binary, which is the one place the packages are guaranteed to
- * be — including inside app.asar, which Electron's fs can read.
- *
- * @param specifier - bare package name.
- * @returns the module namespace, or `null` when it cannot be reached. Never throws.
- */
-async function loadHarnessModule(specifier) {
-  if (harnessModules.has(specifier)) return harnessModules.get(specifier);
-  const bases = [];
-  if (process.argv[1]) bases.push(process.argv[1]);
-  bases.push(process.execPath);
-  let found = null;
-  // A bare import first: it costs nothing and covers a normal (non-asar) install
-  // where the profile or the workspace CAN see the package.
-  try {
-    found = await import(specifier);
-  } catch {
-    /* fall through to the anchored attempts */
-  }
-  if (found === null) {
-    for (const base of bases) {
-      try {
-        const resolved = createRequire(base).resolve(specifier);
-        found = await import(pathToFileURL(resolved).href);
-        break;
-      } catch {
-        /* try the next anchor */
-      }
-    }
-  }
-  harnessModules.set(specifier, found);
-  return found;
-}
+//
+// The loader used to live here. It moved to `lib/harness.js` so the autocommit
+// half can reach the same anchor without a second copy of the asar-safe
+// resolution ladder — and so the bundle gate can assert ONE place.
+// (Imported at the top of this file, with the other imports.)
 
 /**
  * Build the user-role message a resume delivers.
@@ -1704,6 +2329,28 @@ export function apply(ctx, config) {
    * @type {LoopResumeScheduler | null}
    */
   let core = null;
+
+  /**
+   * The autocommit engine.
+   *
+   * Created eagerly because its routes must answer even in a profile with no loop
+   * driver — and because creating it touches no disk: the store is read inside
+   * each call, so a document edited outside the panel is picked up on the next
+   * request instead of at mount time.
+   *
+   * The model rewrite is wired here rather than inside the engine so the engine
+   * stays a pure policy object that a test can build without a host.
+   */
+  const autocommit = createEngine({
+    env: process.env,
+    log: ctx.logger,
+    summarize: ({ measurement, draft, selection }) => summarizeCommit({
+      ctx,
+      selection: selection ?? { provider: '', model: '' },
+      measurement,
+      draft,
+    }),
+  });
 
   /**
    * Live agents by session id. Held at plugin scope so the HTTP routes can
@@ -1759,16 +2406,25 @@ export function apply(ctx, config) {
     if (detail === null && reason === 'upstream.truncated') {
       detail = { message: '输出在长度上限处被截断', code: 'MAX_TOKENS' };
     }
+    if (detail === null && reason === 'upstream.tool-leak') {
+      detail = { message: '模型把工具调用或格式标记当正文输出', code: 'TOOL_LEAK' };
+    }
     if (detail === null) detail = { message: undefined, code: reason };
-    // Two independent pieces of evidence that this was OUR link, not the account:
-    // the error's own shape (adapter-level errno text, a 5xx), or the browser's
-    // first-hand report that this machine went offline around this moment. The
-    // second is what catches a WiFi drop that the provider surfaced as a generic
-    // error, which would otherwise be filed as `error` and need the
-    // `autoResumeOnError` opt-in.
+    // Three independent pieces of evidence that this was OUR link, not the account:
+    // the error's own shape (adapter-level errno text, a 5xx); the browser's report
+    // that this machine went offline around this moment; and — the most reliable
+    // here — the standing monitor's OWN measurement that the link was down within
+    // the last minute. The last one is what makes the judgement precise instead of
+    // textual: a WiFi drop reaches us as "Provider finish_reason: error", a 502 from
+    // a tunnel, an empty response, or the harness's `interrupted` closer, none of
+    // which say "network" — and the harness's own retry ladder can delay the record
+    // by up to ~36 s past the last measurement, so the window has to cover that.
+    // `upstream.aborted` is included because that is where the harness's repair
+    // closer (`{"kind":"interrupted"}`) lands.
+    const ambiguous = reason === 'error' || reason === 'upstream.aborted';
     const networkish = isTransportError(detail) || reason.startsWith('network.')
-      || (reason === 'error' && core.browserWasOffline() === true);
-    core.observeInterrupt(id, networkish && reason === 'error' ? 'network.stream' : reason, detail, seq);
+      || (ambiguous && (core.browserWasOffline() === true || core.linkWasDownWithin()));
+    core.observeInterrupt(id, networkish && ambiguous ? 'network.stream' : reason, detail, seq);
   }), `${NS}: session/event`);
   /**
    * A snapshot that works even before the loop driver exists, so the pill can
@@ -1816,6 +2472,12 @@ export function apply(ctx, config) {
           now: Date.now(),
           networkDown: core === null ? false : core.networkDown,
           net: core === null ? null : { ...core.net, checking: core.netChecking !== null },
+          /**
+           * What the boot scan did, so "did it even look?" is answerable from
+           * outside the process — this host keeps no plugin log, and a scan that
+           * ran yet could not reopen anything used to leave no trace at all.
+           */
+          startup: core === null ? null : core.startup,
           sessions: index.ids().map((id) => snapshotOf(id)),
         },
       };
@@ -1860,6 +2522,117 @@ export function apply(ctx, config) {
       core.clearEpisode(sessionId, 'client-clear');
       return { ok: true, value: snapshotOf(sessionId) };
     },
+
+    // ── autocommit surface ──────────────────────────────────────────────────
+    // Flat names on purpose: the dispatcher keys the table by the path with the
+    // prefix stripped, and every existing route is one segment. A nested
+    // `repos/add` would work but would make this table the only one with slashes.
+    // None of these read `query`, so each takes `body` alone — a handler that
+    // declared a second parameter it never used would trip the bundle gate.
+    async repos() {
+      return { ok: true, value: await autocommit.status() };
+    },
+    async reposAdd(body) {
+      const result = await autocommit.addRepo({
+        repoRoot: body?.repoRoot,
+        name: body?.name,
+        init: body?.init === true,
+      });
+      return result.ok === true ? { ok: true, value: result.repo } : { ok: false, error: result.error };
+    },
+    async reposRemove(body) {
+      const result = await autocommit.removeRepo(body?.repoRoot);
+      return result.ok === true ? { ok: true, value: { removed: body?.repoRoot } } : { ok: false, error: result.error };
+    },
+    async reposToggle(body) {
+      const result = await autocommit.toggleRepo({ repoRoot: body?.repoRoot, enabled: body?.enabled !== false });
+      return result.ok === true ? { ok: true, value: result.repo } : { ok: false, error: result.error };
+    },
+    async tick(body) {
+      const result = await autocommit.tick({
+        dryRun: body?.dryRun === true,
+        only: typeof body?.only === 'string' ? body.only : undefined,
+      });
+      return { ok: true, value: result };
+    },
+    async commit(body) {
+      const repoRoot = typeof body?.repoRoot === 'string' ? body.repoRoot : '';
+      if (repoRoot === '') return { ok: false, error: 'repoRoot required' };
+      const result = await autocommit.commitNow(repoRoot);
+      return result.action === 'committed'
+        ? { ok: true, value: result }
+        : { ok: false, error: result.detail ?? result.reason, value: result };
+    },
+    async settings(body) {
+      // GET (no body) returns the document's switches; POST patches them.
+      if (body === undefined || body === null) {
+        const status = await autocommit.status();
+        return {
+          ok: true,
+          value: {
+            enabled: status.enabled,
+            messageLlm: status.messageLlm,
+            model: status.model,
+            interval: status.interval,
+            rules: status.rules,
+          },
+        };
+      }
+      const result = await autocommit.updateSettings(body);
+      return result.ok === true ? { ok: true, value: result.settings } : { ok: false, error: result.error };
+    },
+    async models() {
+      const catalog = await modelCatalog(ctx);
+      const status = await autocommit.status();
+      return { ok: true, value: { ...catalog, selection: status.model } };
+    },
+    async handoff(body) {
+      // Which workspace does this session belong to? The client needs the id to call
+      // `uiWorkspace.startSession(workspaceId, { prompt })`, and the id only exists in
+      // DSH's own workspace store — a session does not carry it.
+      //
+      // Resolving it on the host (instead of guessing from the current view on the
+      // client) is what makes the handoff land in the SAME workspace even when the
+      // main view has moved to another conversation since.
+      const sessionId = typeof body?.sessionId === 'string' ? body.sessionId.trim() : '';
+      if (sessionId === '') return { ok: false, error: 'sessionId required' };
+      const workspace = findWorkspaceForSession(process.env, sessionId);
+      return {
+        ok: true,
+        value: {
+          sessionId,
+          prompt: `交接（${sessionId}）`,
+          workspace: workspace ?? null,
+        },
+      };
+    },
+    async workspaces() {
+      // The sidebar's own list, so the panel can offer one-click add/remove for the
+      // workspaces the user already sees on the left. The sidebar's `⋯` menu has no
+      // plugin extension point (see lib/autocommit/workspaces.js), which is why this
+      // lives here instead of that menu.
+      //
+      // The response carries the SOURCE as well as the rows: an empty list because
+      // "you have no workspaces" and an empty list because "the host resolved a
+      // different DSH_HOME" look identical to the panel otherwise, and the panel then
+      // has no way to tell the user which one happened.
+      const source = readWorkspaces(process.env);
+      let tracked = new Set();
+      try {
+        const status = await autocommit.status();
+        tracked = new Set(status.repos.map((row) => workspaceKey(row.repoRoot)));
+      } catch (error) {
+        // The list itself is still useful even when the repository scan fails.
+        source.error = source.error ?? String(error?.message ?? error);
+      }
+      return {
+        ok: true,
+        value: {
+          workspaces: source.workspaces.map((row) => ({ ...row, tracked: tracked.has(workspaceKey(row.path)) })),
+          source: { home: source.home, file: source.file, exists: source.exists, error: source.error },
+        },
+      };
+    },
   };
 
   ctx.effect(() => ctx.webServer.register({
@@ -1895,6 +2668,26 @@ export function apply(ctx, config) {
     },
   }), `${NS}: http surface`);
 
+  // ── the autocommit sweep ──
+  //
+  // ONE timer for the whole feature, not one per repository: the engine takes an
+  // in-memory chain per repository, so a shared beat cannot make two passes race.
+  // Mount does NOT run a pass — installing a plugin must never write a commit
+  // before somebody turns the feature on, and the store ships with `enabled:false`
+  // precisely so this timer is inert until the panel says otherwise.
+  //
+  // The cadence is fixed here rather than configurable per repository because the
+  // thing it controls is only "how often we LOOK"; whether a snapshot is allowed
+  // is decided by the repository's own `nextDueAt`.
+  ctx.effect(() => {
+    const timer = setInterval(() => {
+      void autocommit.tick().catch((error) => {
+        ctx.logger.warn(`${NS}: 自动提交一轮失败：${error?.message ?? error}`);
+      });
+    }, AUTOCOMMIT_BEAT_MS);
+    return () => clearInterval(timer);
+  }, `${NS}: autocommit beat`);
+
   // ── the decision core (needs the loop driver) ──
   // `agents` is absent in profiles without a loop driver, so this stays a
   // deferred inject: the plugin still mounts and still serves its HTTP surface
@@ -1920,6 +2713,28 @@ export function apply(ctx, config) {
         if (resolved.verbose) {
           ctx.logger.info(`${NS}: followup 已投递（${meta.auto ? '自动' : '手动'}，第 ${meta.attempt} 次）`);
         }
+      },
+      /**
+       * Reopen a session nothing is driving — the ONLY way a session from a
+       * previous process ever comes back, because no turn and no status edge
+       * exists until an agent does.
+       *
+       * ⚠️ EXACTLY ONE ARGUMENT. There are two `resume` functions in the harness
+       * and only one of them is reachable from here:
+       *   · `AgentLoop.resume(ownerCtx, options)` — the loop's own method.
+       *   · `agents.resume(options)` — the SERVICE facade (AgentRegistry), which
+       *     supplies `ownerCtx = this.ctx` itself and forwards `[ownerCtx, options]`
+       *     to the loop.
+       * `ctx.agents` is the facade, so passing a context first hands the CONTEXT
+       * over as `options`, `options.resumeSessionId` is `undefined`, and the
+       * resume dies on a schema check before it ever touches the log. The call
+       * then looks like a plain failure and the session silently never comes
+       * back. It also repairs an orphan turn on the way (`interruptedTurnClosers`),
+       * which is how a crash-killed turn gets closed.
+       */
+      wake: async (sessionId) => {
+        if (typeof scope.agents?.resume !== 'function') throw new Error('agents.resume 不可用');
+        await scope.agents.resume({ resumeSessionId: sessionId });
       },
     });
     core = created;
@@ -1958,7 +2773,15 @@ export function apply(ctx, config) {
     // born after this plugin loaded, and a profile reload has live agents.
     for (const agent of listAgents(scope)) index.add(agent);
 
-    scope.on('agent/created', ({ agent }) => index.add(agent));
+    scope.on('agent/created', ({ agent }) => {
+      index.add(agent);
+      // An agent that just appeared is idle, and its arrival is the moment a
+      // seeded episode becomes actionable. Without this the episode stayed
+      // unreachable until something else happened to poke the scheduler — a
+      // status edge may never arrive if the agent is published already idle.
+      const id = sessionIdOf(agent?.session);
+      if (id !== undefined) created.observeIdle(id);
+    });
     scope.on('agent/disposed', ({ agent }) => {
       const id = sessionIdOf(agent?.session);
       if (id !== undefined) created.clearEpisode(id, 'agent-disposed');
@@ -1991,46 +2814,114 @@ export function apply(ctx, config) {
     scope.effect(() => {
       let cancelled = false;
       void (async () => {
+        const startedAt = Date.now();
+        // Published BEFORE the scan finishes, so `/list` can tell "still scanning"
+        // from "scanned and found nothing" — the difference between slow and broken.
+        created.startup = { at: startedAt, done: false, scanned: 0, resumed: 0, woken: 0, skipped: [], items: [], error: null };
         try {
           const summary = await recoverInterruptedSessions({
             config: resolved,
             core: created,
             log: ctx.logger,
             resolveAgent: (sessionId) => index.get(sessionId),
+            // The supported crash-recovery path: `agents.resume` repairs the
+            // interrupted turn (its own `interruptedTurnClosers`) and publishes an
+            // agent for an otherwise dormant session. The single-argument
+            // contract and its failure mode are documented on `wake` above; one
+            // implementation, so the retry path and the scan cannot drift apart.
             wake: async (sessionId) => {
-              // The supported crash-recovery path: it repairs the interrupted
-              // turn (its own `interruptedTurnClosers`) and publishes an agent
-              // for an otherwise dormant session. Throws when the id is already
-              // owned, which is exactly the race we want to lose quietly.
-              //
-              // ⚠️ EXACTLY ONE ARGUMENT. There are two `resume` functions in the
-              // harness and only one of them is reachable from here:
-              //   · `AgentLoop.resume(ownerCtx, options)` — the loop's own method.
-              //   · `agents.resume(options)` — the SERVICE facade (AgentRegistry),
-              //     which supplies `ownerCtx = this.ctx` itself and forwards
-              //     `[ownerCtx, options]` to the loop.
-              // `ctx.agents` is the facade, so passing a context first hands the
-              // CONTEXT over as `options`, `options.resumeSessionId` is
-              // `undefined`, and the resume dies on a schema check before it ever
-              // touches the log. The call then looks like a plain failure and the
-              // session silently never comes back — which is what this comment is
-              // here to prevent someone reintroducing.
-              if (typeof scope.agents?.resume !== 'function') throw new Error('agents.resume 不可用');
-              await scope.agents.resume({ resumeSessionId: sessionId });
+              await created.wake(sessionId);
               // The published agent may already be idle, in which case no status
               // edge will arrive to arm the delay.
               created.observeIdle(sessionId);
             },
+            /**
+             * Readiness gate, and the reason this exists.
+             *
+             * 2026-12-05: every DSH boot woke its interrupted sessions ~6 s after
+             * launch, while the profile's preset rows were still mounting. The
+             * agent created then carried an EMPTY tool layer (2 tools: the
+             * memory plugin's), and it is never rebuilt — `read`, `pwsh`, `grep`,
+             * `edit`… all answered `Error: unknown tool` for that session until
+             * the app was restarted, and the restart simply replayed the race.
+             *
+             * So: sleep a short grace, then poll the preset registry until it
+             * reports at least one preset, capped by `startupReadyTimeoutMs`.
+             * An empty registry is exactly "the profile's preset rows are not
+             * loaded yet", which is the condition that must not be woken into.
+             */
+            isReady: async () => {
+              // A context with no service lookup cannot expose a registry, so
+              // there is nothing to wait for (minimal hosts, mount harnesses).
+              if (typeof scope.get !== 'function') return true;
+              const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, Math.max(0, ms)));
+              const registryReady = async () => {
+                const registry = typeof scope.get === 'function' ? scope.get('agentPresets') : undefined;
+                if (registry === undefined || registry === null || typeof registry.list !== 'function') return false;
+                try {
+                  const rows = await registry.list();
+                  return Array.isArray(rows) && rows.length > 0;
+                } catch {
+                  /* the registry is up but not answering yet */
+                }
+                return false;
+              };
+              // Fast path first: a host whose preset rows are already mounted
+              // (a reload, a warm boot, the mount tests) wakes with no delay.
+              if (await registryReady()) return true;
+              const deadline = Date.now() + resolved.startupReadyTimeoutMs;
+              for (;;) {
+                if (Date.now() >= deadline) {
+                  ctx.logger.info(`${NS}: 等预设注册表超时（${resolved.startupReadyTimeoutMs}ms），照常唤醒`);
+                  return false;
+                }
+                await sleep(resolved.startupReadyPollMs);
+                if (await registryReady()) return true;
+              }
+            },
+            /**
+             * Watchdog: read the tool count of the request the wake produced.
+             * A healthy resume carries the whole preset catalog; ≤2 means the
+             * agent was born without one, and the session is about to fail every
+             * tool call, so say so once instead of waiting for the person to
+             * notice.
+             */
+            watchTools: async (entry) => {
+              if (!(resolved.startupToolWatchdogMs > 0)) return null;
+              await new Promise((resolve) => setTimeout(resolve, resolved.startupToolWatchdogMs));
+              const events = parseLogLines(readSessionLogTail(entry.file, { minLines: 4 }));
+              let last = null;
+              for (const event of events) {
+                if (event !== null && typeof event === 'object' && event.type === 'request/header') last = event;
+              }
+              if (last === null) return null;
+              const tools = last?.data?.header?.tools;
+              const count = Array.isArray(tools) ? tools.length : 0;
+              return {
+                tools: count,
+                warning: count <= 2
+                  ? `唤醒后首个请求只带 ${count} 个工具：预设插件未挂载，该会话的工具调用会全部报 unknown tool`
+                  : null,
+              };
+            },
           });
           if (cancelled) return;
+          created.startup = { at: startedAt, ms: Date.now() - startedAt, done: true, ...summary };
           if (resolved.verbose || summary.resumed > 0) {
             ctx.logger.info(
               `${NS}: 启动扫描完成（查看 ${summary.scanned} 个会话，判定中断 ${summary.resumed}，唤醒 ${summary.woken}）`,
             );
           }
+          // A wake that failed inside the scan has already asked `revive` for a
+          // retry (see `recoverInterruptedSessions`), so there is nothing to mop up
+          // here: a second request from this side would only be a duplicate.
         } catch (error) {
           // Recovery is a convenience: a failure here must never take the
           // plugin (or the boot) down with it.
+          created.startup = {
+            at: startedAt, ms: Date.now() - startedAt, done: true, scanned: 0, resumed: 0, woken: 0, skipped: [], items: [],
+            error: String(error?.message ?? error),
+          };
           ctx.logger.info(`${NS}: 启动扫描失败：${error?.message ?? error}`);
         }
       })();

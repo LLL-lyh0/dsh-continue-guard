@@ -32,14 +32,29 @@ const sha = (path) => createHash('sha256').update(readFileSync(path)).digest('he
 
 const MUTATIONS = [
   {
+    // 2026-12-05: every boot woke its interrupted sessions ~6 s after launch,
+    // while the profile's preset rows were still mounting. The agent created then
+    // carried an EMPTY tool layer (2 tools: the memory plugin's) and it is never
+    // rebuilt, so `read`/`pwsh`/`grep`/`edit` answered `unknown tool` for the rest
+    // of that session. The gate is a CALL, and a call is exactly what can be
+    // deleted without any rule, config default or shape changing — so it needs its
+    // own mutation.
+    name: 'the boot wake skips the preset-registry readiness gate',
+    file: INDEX,
+    from: "    if (typeof isReady === 'function') {",
+    to: "    if (false && typeof isReady === 'function') {",
+    gate: 'verify-host.mjs',
+    catches: 'the gate must settle before the wake',
+  },
+  {
     // THE SHIPPED BUG. `ctx.agents` is the AgentRegistry FACADE, which supplies
     // `ownerCtx` itself; passing a context first makes `options` the context,
     // `options.resumeSessionId` undefined, and the resume dies on a schema check
     // before it ever opens the log.
     name: 'the wake hands the service a context as if it were the loop (two-argument resume)',
     file: INDEX,
-    from: '              await scope.agents.resume({ resumeSessionId: sessionId });',
-    to: '              await scope.agents.resume(scope, { resumeSessionId: sessionId });',
+    from: '        await scope.agents.resume({ resumeSessionId: sessionId });',
+    to: '        await scope.agents.resume(scope, { resumeSessionId: sessionId });',
     gate: 'verify-mount.mjs',
     catches: 'through the service contract',
   },
@@ -50,8 +65,8 @@ const MUTATIONS = [
     // runs. Either alone would have missed the day the other is weakened.
     name: 'the two-argument resume, as seen by the static contract check',
     file: INDEX,
-    from: '              await scope.agents.resume({ resumeSessionId: sessionId });',
-    to: '              await scope.agents.resume(scope, { resumeSessionId: sessionId });',
+    from: '        await scope.agents.resume({ resumeSessionId: sessionId });',
+    to: '        await scope.agents.resume(scope, { resumeSessionId: sessionId });',
     gate: 'verify-bundle.mjs',
     catches: 'the way the service is actually shaped',
   },
@@ -67,13 +82,18 @@ const MUTATIONS = [
     // therefore not observable, and reporting it as MISSED would be the runner's
     // mistake rather than the gate's — so the mutation targets the real invariant
     // ("a woken session gets armed") instead of one of the two ways to satisfy it.
-    name: 'a woken session is never armed (both arming edges removed)',
+    name: 'a woken session is never armed (every arming edge removed)',
     file: INDEX,
     edits: [
       ['              created.observeIdle(sessionId);', '              // mutation: no idle nudge'],
+      ['      if (id !== undefined) created.observeIdle(id);', '      if (false) created.observeIdle(id);'],
       [
-        '      if (wasReachable !== true && this.config.autoResume) {',
-        '      if (false && wasReachable !== true && this.config.autoResume) {',
+        '        if (state.stopped) this.evaluate(sessionId, `revive:${why}`);',
+        '        // mutation: no re-examination after a reopen',
+      ],
+      [
+        '      if (wasReachable !== true) this.wakeWaitingSessions(`net:${trigger}`);',
+        '      if (false) this.wakeWaitingSessions(`net:${trigger}`);',
       ],
     ],
     gate: 'verify-mount.mjs',
@@ -140,6 +160,49 @@ const MUTATIONS = [
     to: '    if (false) break;',
     gate: 'verify-host.mjs',
     catches: 'the scan obeys its cap and its switches',
+  },
+  {
+    // The production failure of 11-18: the episode is seeded, `agents.resume`
+    // throws because the host is still booting, and the session is left waiting
+    // for an event that can never come (no agent → no turn → no status edge).
+    name: 'a session with no agent is left waiting for an event that cannot come',
+    file: INDEX,
+    from: '      this.revive(sessionId, trigger);\n',
+    to: '',
+    gate: 'verify-host.mjs',
+    catches: 'an episode with no agent asks the host to reopen the session',
+  },
+  {
+    name: 'reopening an unopenable session ignores its attempt ceiling',
+    file: INDEX,
+    from: '    if (state.wakeTries >= WAKE_ATTEMPTS) return;',
+    to: '    if (false) return;',
+    gate: 'verify-host.mjs',
+    catches: 'reopening gives up after a bounded number of tries',
+  },
+  {
+    name: 'reopening is retried on every gate instead of on a schedule',
+    file: INDEX,
+    from: '    if (this.now() < state.wakeAt) return;',
+    to: '    if (false) return;',
+    gate: 'verify-host.mjs',
+    catches: 'reopening is spaced, not retried on every gate',
+  },
+  {
+    name: 'the boot scan keeps no record of what it did',
+    file: INDEX,
+    from: '          created.startup = { at: startedAt, ms: Date.now() - startedAt, done: true, ...summary };',
+    to: '          created.startup = { at: startedAt, done: true, scanned: 0, resumed: 0, woken: 0, skipped: [], items: [], error: null };',
+    gate: 'verify-mount.mjs',
+    catches: 'a host that refuses the wake at boot is retried until the session comes back',
+  },
+  {
+    name: 'a new interruption keeps the spent reopen attempts',
+    file: INDEX,
+    from: '    state.wakeTries = 0;\n    state.wakeAt = 0;\n',
+    to: '    state.wakeAt = 0;\n',
+    gate: 'verify-host.mjs',
+    catches: 'a new interruption earns fresh reopen attempts',
   },
 ];
 

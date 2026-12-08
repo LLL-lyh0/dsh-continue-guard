@@ -25,7 +25,7 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = join(HERE, '..');
 const README = join(ROOT, 'README.md');
 
-const GATES = ['verify-host', 'verify-client', 'verify-bundle', 'verify-mount'];
+const GATES = ['verify-host', 'verify-client', 'verify-bundle', 'verify-mount', 'verify-autocommit'];
 
 const failures = [];
 const check = (name, body) => {

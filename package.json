@@ -1,6 +1,6 @@
 {
   "name": "dsh-continue-guard",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "一键「继续」：在输入栏提供一键续跑意外中断的会话；常驻网络监测，网一回来 2 秒内自动续跑；宿主重启（含正常关机）后接上被进程退出打断、没跑完的回合。One-click continue for interrupted sessions, with a resident link monitor that resumes within seconds of the network returning and startup recovery for turns a host restart left unfinished.",
   "type": "module",
   "license": "MIT",
@@ -24,6 +24,7 @@
     "index.js",
     "client.js",
     "cordis.patch.yml",
+    "lib/**/*.js",
     "locale/*.json",
     "icon.svg",
     "README.md",
@@ -32,11 +33,12 @@
     "docs/store/*"
   ],
   "scripts": {
-    "test": "node scripts/verify-host.mjs && node scripts/verify-client.mjs && node scripts/verify-bundle.mjs && node scripts/verify-mount.mjs && node scripts/check-readme-counts.mjs",
+    "test": "node scripts/verify-host.mjs && node scripts/verify-client.mjs && node scripts/verify-bundle.mjs && node scripts/verify-mount.mjs && node scripts/verify-autocommit.mjs && node scripts/check-readme-counts.mjs",
     "test:host": "node scripts/verify-host.mjs",
     "test:client": "node scripts/verify-client.mjs",
     "test:bundle": "node scripts/verify-bundle.mjs",
     "test:mount": "node scripts/verify-mount.mjs",
+    "test:autocommit": "node scripts/verify-autocommit.mjs",
     "test:docs": "node scripts/check-readme-counts.mjs",
     "test:mutation": "node scripts/mutate-client.mjs && node scripts/mutate-monitor.mjs && node scripts/mutate-startup.mjs && node scripts/mutate-readme.mjs"
   },

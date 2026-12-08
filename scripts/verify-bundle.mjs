@@ -232,8 +232,47 @@ check('a manual click sends through the real submission pipeline', () => {
   if (/kind:\s*'user'/.test(client)) throw new Error("the client forges { kind: 'user' }");
 });
 
-check('the client captures sessions through a deferred inject, not a static one', () => {
+check('the snapshot page registers into settings.section, not the sidebar', () => {
   const client = read('client.js');
+  if (!client.includes("'settings.section'")) throw new Error('the settings section is never registered');
+  // The page configures something; the sidebar is for destinations. Putting it in
+  // the sidebar would also collide on `order` with three shipped entries, so the
+  // position is pinned to the number this package chose (68: after 开机自启动 = 66).
+  if (!/SNAPSHOT_SECTION_ORDER\s*=\s*68\b/.test(client)) {
+    throw new Error('the section order must be 68 and must not collide with a shipped one');
+  }
+  if (!/ctx\.slots\.register\(\{[\s\S]{0,200}?name: 'settings\.section'/.test(client)) {
+    throw new Error('the section is declared but never registered');
+  }
+  return 'settings.section';
+});
+
+check('the snapshot page talks to the same origin the page was served from', () => {
+  const client = read('client.js');
+  const paths = [...client.matchAll(/'api\/dsh-continue-guard\/([a-zA-Z]+)'/g)].map((m) => m[1]);
+  if (paths.length === 0) throw new Error('the page calls no host routes');
+  for (const name of ['repos', 'reposAdd', 'reposRemove', 'reposToggle', 'tick', 'commit', 'settings', 'models', 'workspaces']) {
+    if (!paths.includes(name)) throw new Error(`route "${name}" is never called by the page`);
+  }
+  return `${paths.length} routes`;
+});
+
+check('a failed workspace fetch is not rendered as "you have no workspaces"', () => {
+  const client = read('client.js');
+  // The shipped bug: a 404 (host running an older plugin build, so the route did
+  // not exist yet) produced an empty array, and the panel said 「还没有工作区」 while
+  // the store held 17 entries. A failure and an empty list must be different states.
+  if (!client.includes('fromWorkspaceError')) throw new Error('no visible copy for a failed read');
+  if (!client.includes('setWorkspaceState({ rows: [], source: null, error:')
+    && !client.includes('setWorkspaceState({\n            rows: [],')) {
+    throw new Error('a failed fetch must carry an error, not a bare empty list');
+  }
+  // And the empty state must name the file it read, so a wrong DSH_HOME is visible.
+  if (!client.includes('workspaceState.source?.file')) throw new Error('the empty state hides which file was read');
+  return 'error and empty are distinct';
+});
+
+check('the client captures sessions through a deferred inject, not a static one', () => {  const client = read('client.js');
   const staticInject = /inject:\s*\[([^\]]*)\]/.exec(client);
   if (staticInject === null) throw new Error('no static inject declared');
   if (staticInject[1].includes('sessions')) {

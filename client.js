@@ -34,6 +34,7 @@ window.__ModuleLoader__.load({
       resume: 'api/dsh-continue-guard/resume',
       probe: 'api/dsh-continue-guard/probe',
       network: 'api/dsh-continue-guard/network',
+      handoff: 'api/dsh-continue-guard/handoff',
     };
     /** What the composer would have sent had the user typed it themselves. */
     const DEFAULT_TEXT = '继续';
@@ -47,6 +48,18 @@ window.__ModuleLoader__.load({
      * @type {object | null}
      */
     let sessionsService = null;
+
+    /**
+     * The workspace shell: `startSession(workspaceId, { prompt })` opens a blank in
+     * a workspace and prefills its composer — the same entry the sidebar's New
+     * Session button uses, which is why a handoff opens a real conversation instead
+     * of a plugin-invented one.
+     *
+     * Deferred like `sessions`: a profile without the shell must still render both
+     * buttons, and the handoff one then explains itself instead of vanishing.
+     * @type {object | null}
+     */
+    let workspaceService = null;
 
     /**
      * Send the resume text the way the composer sends anything.
@@ -121,6 +134,12 @@ window.__ModuleLoader__.load({
         tipOffline: '网络还没恢复，恢复后会自动继续。',
         tipIdle: '没有检测到中断。点一下也会补发「继续」。',
         netDown: '离线',
+        handoff: '交接',
+        handoffBusy: '开新会话…',
+        handoffSent: '已在新会话里预填「交接」',
+        handoffFailed: '交接失败',
+        handoffNoService: '这个界面拿不到会话服务，交接用不了',
+        handoffTip: '在同项目里新建一个会话，并把「交接（原会话 id）」预填进输入框',
       },
       en: {
         resume: 'Continue',
@@ -136,6 +155,12 @@ window.__ModuleLoader__.load({
         tipOffline: 'Offline — it will resume automatically when the link returns.',
         tipIdle: 'No interruption detected. Clicking still sends a「继续」.',
         netDown: 'offline',
+        handoff: 'Handoff',
+        handoffBusy: 'Opening…',
+        handoffSent: 'Prefilled「交接」in a new session',
+        handoffFailed: 'Handoff failed',
+        handoffNoService: 'The session service is unavailable here, so handoff cannot run',
+        handoffTip: 'Open a new session in the same workspace and prefill「交接（session id）」',
       },
     };
 
@@ -331,6 +356,49 @@ window.__ModuleLoader__.load({
       // clicks landing in the same tick would both pass a state-based guard and
       // send twice.
       const sending = React.useRef(false);
+
+      /**
+       * One-click handoff: open a blank in THIS session's workspace and prefill it
+       * with `交接（<sessionId>）`.
+       *
+       * The prompt text and the workspace id both come from the host, because the
+       * workspace id exists only in DSH's own workspace store and the session does
+       * not carry it. The blank is created through `uiWorkspace.startSession`, the
+       * same entry the sidebar's New Session button uses, so the new conversation
+       * lands in the same workspace rather than wherever the main view happens to be.
+       *
+       * Draft policy is the composer's default (`keep`): an empty box receives the
+       * text, and a box the user already typed into is left alone. Overwriting a
+       * half-written message to satisfy a prefill would be the wrong trade.
+       */
+      const [handoffBusy, setHandoffBusy] = React.useState('');
+      const handoffBusyRef = React.useRef(false);
+      const onHandoff = async () => {
+        if (handoffBusyRef.current || sessionId === undefined || sessionId === null) return;
+        handoffBusyRef.current = true;
+        setHandoffBusy('handoff');
+        setFlash('');
+        try {
+          if (workspaceService === null || typeof workspaceService.startSession !== 'function') {
+            setFlash(t.handoffNoService);
+            return;
+          }
+          const answer = await call(API.handoff, { sessionId: String(sessionId) });
+          const prompt = answer && typeof answer.prompt === 'string' && answer.prompt !== ''
+            ? answer.prompt
+            : `交接（${String(sessionId)}）`;
+          const workspaceId = answer?.workspace?.id;
+          // `undefined` is a valid argument: the shell then resolves the workspace
+          // from the current session, which is the same one this pill belongs to.
+          workspaceService.startSession(workspaceId, { prompt });
+          setFlash(t.handoffSent);
+        } catch (error) {
+          setFlash(`${t.handoffFailed}: ${error?.message ?? error}`);
+        } finally {
+          handoffBusyRef.current = false;
+          setHandoffBusy('');
+        }
+      };
       const onClick = async () => {
         if (sending.current || sessionId === undefined || sessionId === null) return;
         sending.current = true;
@@ -405,6 +473,14 @@ window.__ModuleLoader__.load({
       }
 
       const style = { ...PILL_STYLE, ...(tone === null ? null : tone) };
+      /**
+       * The handoff button's tooltip carries the destination, because "交接" alone
+       * does not say WHICH workspace the new conversation will open in — and that
+       * is the one thing a user can get wrong at a glance.
+       */
+      const handoffTitle = workspaceService === null
+        ? t.handoffNoService
+        : t.handoffTip;
       // `pill: false` means "no capsule" — drop the chrome, keep the affordance.
       // Mutating only the weight would silently disagree with the option name,
       // which is worse than not having the option.
@@ -421,6 +497,7 @@ window.__ModuleLoader__.load({
           title,
           'aria-label': title,
           disabled: busy !== '',
+          'data-dsh-continue-guard-action': 'resume',
           style: { ...style, opacity: busy !== '' ? 0.7 : (stopped || armed || flash !== '' ? 1 : 0.72) },
         },
           h('span', { style: ICON_WRAP, 'aria-hidden': 'true' },
@@ -435,9 +512,598 @@ window.__ModuleLoader__.load({
             style: { width: 6, height: 6, borderRadius: '50%', background: 'var(--dsw-alias-brand-danger, #e05c5c)', display: 'inline-block' },
           }) : null,
         ),
+        h('button', {
+          type: 'button',
+          onClick: onHandoff,
+          title: handoffTitle,
+          'aria-label': handoffTitle,
+          disabled: busy !== '' || handoffBusy !== '',
+          'data-dsh-continue-guard-action': 'handoff',
+          style: {
+            ...style,
+            // Secondary affordance: same chrome, quieter weight. It must not read
+            // as a second "continue" — the two do opposite things.
+            marginLeft: 6,
+            opacity: busy !== '' || handoffBusy !== '' ? 0.7 : 0.62,
+          },
+        },
+          h('span', null, handoffBusy === 'handoff' ? t.handoffBusy : t.handoff),
+        ),
         h('span', { style: HIDDEN, role: 'status', 'aria-live': 'polite' }, flash),
       );
     }
+
+    // ── the work-snapshot settings page ─────────────────────────────────────
+    //
+    // A second surface on the same plugin: the pill answers "resume this session",
+    // the page answers "which repositories does this plugin snapshot, how big must
+    // a change be, and which model names it". Both halves share the host routes.
+    //
+    // It lives in `settings.section` rather than the sidebar because it configures
+    // something, and because a plugin that quietly commits to your repositories
+    // must be findable in the place you look when something is wrong.
+
+    const SNAP_API = {
+      status: 'api/dsh-continue-guard/repos',
+      add: 'api/dsh-continue-guard/reposAdd',
+      remove: 'api/dsh-continue-guard/reposRemove',
+      toggle: 'api/dsh-continue-guard/reposToggle',
+      tick: 'api/dsh-continue-guard/tick',
+      commit: 'api/dsh-continue-guard/commit',
+      settings: 'api/dsh-continue-guard/settings',
+      models: 'api/dsh-continue-guard/models',
+      workspaces: 'api/dsh-continue-guard/workspaces',
+    };
+
+    const SNAP_COPY = {
+      zh: {
+        nav: '工作快照',
+        title: '工作快照',
+        subtitle: '按改动量自适应地把你的仓库提交成快照。装完默认关闭，打开之后才开始写提交。',
+        master: '启用自动提交',
+        masterHint: '关闭时既不统计也不提交；打开后按下面的门槛与节奏工作。',
+        busy: '处理中…',
+        model: '提交信息模型',
+        modelAuto: '自动（按目录顺序逐个尝试）',
+        modelHint: '与会话输入框旁的选择器是同一份目录。模型不可用时回落到模板，提交照常发生。',
+        modelLlm: '让模型改写提交标题',
+        modelUnavailable: '读不到模型目录，暂时只能自动挑选。',
+        modelFailed: '这些 provider 没读出来：',
+        gates: '提交门槛',
+        minLines: '至少改动行数',
+        minLinesHint: '新增 + 删除的行数合计。二进制文件没有行数，所以另有一条门槛。',
+        minBinary: '至少二进制文件数',
+        minBinaryHint: '贴图/模型/音频改动算 0 行，靠这一条才不会被行数门槛永远挡住。',
+        quiet: '写入静默期（秒）',
+        quietHint: '最新的改动文件必须静止这么久。Unity 保存场景要十几秒，抢在这之前提交会拿到半个文件。',
+        maxDefer: '静默期最长等待（分钟）',
+        maxDeferHint: '高频改动时最新文件永远「刚写过」。等满这么久就强制提交——否则一次也提交不了。0 = 关闭静默期。',
+        forced: '强制提交',
+        waitingFor: '已等',
+        minutesShort: '分钟',
+        rhythm: '节奏',
+        minMinutes: '最短间隔（分钟）',
+        maxMinutes: '最长间隔（分钟）',
+        rhythmHint: '改动越大越接近最短间隔，越大越久。空转时按最长间隔。',
+        repos: '仓库',
+        addPlaceholder: '仓库根路径，例如 E:\\UnityHub\\First',
+        add: '添加',
+        initWith: '顺便 git init',
+        fromWorkspace: '从工作区一键添加',
+        fromWorkspaceHint: '这些就是左侧栏的工作区。「加入」之后，该目录按上面的门槛与节奏自动快照。',
+        fromWorkspaceEmpty: '还没有工作区。',
+        fromWorkspaceError: '读不到工作区列表',
+        workspaceJoin: '加入',
+        workspaceJoined: '已加入',
+        workspaceSessions: '个会话',
+        noRepos: '还没有仓库。添加一个后，它会按上面的门槛与节奏自动快照。',
+        empty: '空',
+        ownerDaemon: 'GitAutoManager 托管',
+        ownerOther: '其他进程持锁',
+        ownerPlugin: '本插件',
+        pending: '待提交',
+        branch: '分支',
+        checkNow: '立即检查',
+        commitNow: '立即提交',
+        remove: '移除',
+        enableRepo: '启用',
+        history: '最近快照',
+        noHistory: '还没有提交记录。',
+        lines: '行',
+        files: '个文件',
+        lasterr: '错误',
+        confirmRemove: '把这个仓库从列表里移除？（不会碰工作区）',
+        settingsSaved: '已保存',
+      },
+      en: {
+        nav: 'Work snapshots',
+        title: 'Work snapshots',
+        subtitle: 'Commits your repositories as snapshots, paced by how much changed. Off until you turn it on.',
+        master: 'Enable automatic commits',
+        masterHint: 'When off, nothing is measured and nothing is committed.',
+        busy: 'Working…',
+        model: 'Commit-message model',
+        modelAuto: 'Auto (walk the catalogue in order)',
+        modelHint: 'The same catalogue the composer lists. If the model fails, the template names the commit instead.',
+        modelLlm: 'Let the model rewrite the subject',
+        modelUnavailable: 'Model catalogue unreadable; only automatic picking is available.',
+        modelFailed: 'These providers could not be read:',
+        gates: 'Gates',
+        minLines: 'Minimum changed lines',
+        minLinesHint: 'Added + deleted. Binary files have no line count, hence the gate below.',
+        minBinary: 'Minimum binary files',
+        minBinaryHint: 'Art changes count as zero lines; without this they would never be snapshotted.',
+        quiet: 'Write-quiet period (seconds)',
+        quietHint: 'The newest changed file must sit still this long — saving a scene takes a while.',
+        maxDefer: 'Longest wait past the quiet period (minutes)',
+        maxDeferHint: 'Under constant editing the newest file is always "just written". After this long the commit goes out anyway — otherwise nothing would ever be committed. 0 disables the quiet gate.',
+        forced: 'forced',
+        waitingFor: 'waiting',
+        minutesShort: 'min',
+        rhythm: 'Rhythm',
+        minMinutes: 'Shortest interval (minutes)',
+        maxMinutes: 'Longest interval (minutes)',
+        rhythmHint: 'Bigger changes shrink the interval; an idle tree waits the longest.',
+        repos: 'Repositories',
+        addPlaceholder: 'Repository root, e.g. E:\\UnityHub\\First',
+        add: 'Add',
+        initWith: 'git init if needed',
+        fromWorkspace: 'Add from workspaces',
+        fromWorkspaceHint: 'These are the workspaces in the left sidebar. Joining one snapshots that directory on the gates above.',
+        fromWorkspaceEmpty: 'No workspaces yet.',
+        fromWorkspaceError: 'Could not read the workspace list',
+        workspaceJoin: 'Join',
+        workspaceJoined: 'Joined',
+        workspaceSessions: 'sessions',
+        noRepos: 'No repositories yet. Add one and it will be snapshotted on the rhythm above.',
+        empty: 'empty',
+        ownerDaemon: 'Owned by GitAutoManager',
+        ownerOther: 'Locked by another process',
+        ownerPlugin: 'This plugin',
+        pending: 'pending',
+        branch: 'branch',
+        checkNow: 'Check now',
+        commitNow: 'Commit now',
+        remove: 'Remove',
+        enableRepo: 'Enabled',
+        history: 'Recent snapshots',
+        noHistory: 'No commits yet.',
+        lines: 'lines',
+        files: 'files',
+        lasterr: 'error',
+        confirmRemove: 'Remove this repository from the list? The work tree is not touched.',
+        settingsSaved: 'Saved',
+      },
+    };
+
+    function pickSnapCopy() {
+      const lang = (typeof document !== 'undefined' && document.documentElement && document.documentElement.lang) || '';
+      return lang.toLowerCase().startsWith('zh') ? SNAP_COPY.zh : SNAP_COPY.en;
+    }
+
+    /** Document-relative POST/GET through the same origin the page was served from. */
+    async function snapFetch(path, body) {
+      const response = await fetch(path, body === undefined
+        ? { method: 'GET', cache: 'no-store' }
+        : {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(body),
+          cache: 'no-store',
+        });
+      const payload = await response.json().catch(() => null);
+      if (payload === null) return { ok: false, error: `HTTP ${response.status}` };
+      return payload;
+    }
+
+    const S = {
+      page: { display: 'flex', flexDirection: 'column', gap: '14px', padding: '4px 2px 24px' },
+      card: {
+        border: '0.5px solid var(--dsw-alias-border-l1,#3a3a3a)',
+        borderRadius: '10px',
+        padding: '13px 15px',
+        background: 'var(--dsw-alias-bg-l1,#1c1c1c)',
+        display: 'flex',
+        flexDirection: 'column',
+        gap: '10px',
+      },
+      h2: { margin: 0, fontSize: '12.5px', fontWeight: 600, color: 'var(--dsw-alias-label-primary,#eee)' },
+      row: { display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' },
+      label: { fontSize: '12.5px', color: 'var(--dsw-alias-label-primary,#eee)' },
+      hint: { fontSize: '11.5px', color: 'var(--dsw-alias-label-secondary,#9a9a9a)', lineHeight: '1.5' },
+      input: {
+        flex: '1 1 220px',
+        minWidth: 0,
+        background: 'var(--dsw-alias-bg-l2,#141414)',
+        color: 'var(--dsw-alias-label-primary,#eee)',
+        border: '0.5px solid var(--dsw-alias-border-l1,#3a3a3a)',
+        borderRadius: '7px',
+        padding: '7px 9px',
+        fontSize: '12.5px',
+        fontFamily: 'inherit',
+        outline: 'none',
+      },
+      num: { flex: '0 0 96px', width: '96px' },
+      btn: {
+        flex: 'none',
+        cursor: 'pointer',
+        borderRadius: '7px',
+        border: '0.5px solid var(--dsw-alias-border-l1,#3a3a3a)',
+        background: 'var(--dsw-alias-interactive-bg-hover,#2a2a2a)',
+        color: 'var(--dsw-alias-label-primary,#eee)',
+        fontSize: '12px',
+        padding: '5px 11px',
+        fontFamily: 'inherit',
+      },
+      btnDanger: {
+        flex: 'none',
+        cursor: 'pointer',
+        borderRadius: '7px',
+        border: '0.5px solid var(--dsw-alias-border-l1,#3a3a3a)',
+        background: 'transparent',
+        color: 'var(--dsw-alias-label-secondary,#9a9a9a)',
+        fontSize: '12px',
+        padding: '5px 9px',
+        fontFamily: 'inherit',
+      },
+      repo: {
+        display: 'flex',
+        flexDirection: 'column',
+        gap: '6px',
+        padding: '10px 12px',
+        borderRadius: '8px',
+        background: 'var(--dsw-alias-bg-l2,#141414)',
+        border: '0.5px solid var(--dsw-alias-border-l1,#3a3a3a)',
+      },
+      path: { fontSize: '12.5px', color: 'var(--dsw-alias-label-primary,#eee)', wordBreak: 'break-all' },
+      meta: { fontSize: '11.5px', color: 'var(--dsw-alias-label-secondary,#9a9a9a)' },
+      warn: { fontSize: '11.5px', color: 'var(--dsw-alias-label-warn,#d8a13a)' },
+      listItem: {
+        display: 'flex',
+        gap: '8px',
+        fontSize: '11.5px',
+        color: 'var(--dsw-alias-label-secondary,#9a9a9a)',
+        borderBottom: '0.5px solid var(--dsw-alias-border-l1,#3a3a3a)',
+        paddingBottom: '5px',
+      },
+    };
+
+    function switchStyle(on) {
+      return {
+        position: 'relative', flex: 'none', width: '34px', height: '20px', padding: 0,
+        border: 'none', borderRadius: '999px', cursor: 'pointer',
+        background: on ? 'var(--dsw-alias-brand-primary,#4c8dff)' : 'var(--dsw-alias-border-l2,#4a4a4a)',
+        transition: 'background .15s',
+      };
+    }
+    function knobStyle(on) {
+      return {
+        position: 'absolute', top: '2px', left: on ? '16px' : '2px', width: '16px', height: '16px',
+        borderRadius: '50%', background: 'var(--dsw-alias-bg-l1,#fff)', transition: 'left .15s',
+      };
+    }
+
+    function SnapshotPage() {
+      const t = React.useMemo(pickSnapCopy, []);
+      const [status, setStatus] = React.useState(null);
+      const [catalog, setCatalog] = React.useState(null);
+      const [draft, setDraft] = React.useState(null);
+      const [busy, setBusy] = React.useState('');
+      const [notice, setNotice] = React.useState('');
+      const [pathInput, setPathInput] = React.useState('');
+      const [initOn, setInitOn] = React.useState(false);
+      /**
+       * The sidebar's own workspace list, plus where the host read it from.
+       *
+       * Loaded from the host, which reads `storages/workspace.json` — the same file
+       * the sidebar renders. The `⋯` menu on a workspace row has no plugin extension
+       * point, so one-click add/remove lives here instead, over the identical list.
+       *
+       * `null` means "still loading", `[]` means "loaded, genuinely empty", and the
+       * `source` field explains the second case: a wrong DSH_HOME and "no workspaces
+       * yet" must not read as the same sentence.
+       */
+      const [workspaceState, setWorkspaceState] = React.useState(null);
+
+      const load = React.useCallback(async () => {
+        const payload = await snapFetch(SNAP_API.status).catch((error) => ({ ok: false, error: String(error?.message ?? error) }));
+        if (payload.ok === true) {
+          setStatus(payload.value);
+          setDraft(payload.value);
+        } else {
+          setNotice(payload.error ?? t.lasterr);
+        }
+      }, [t.lasterr]);
+
+      const loadWorkspaces = React.useCallback(async () => {
+        // A failure must NOT be rendered as an empty list: that is what made the
+        // first version show "还没有工作区" while the store had 17 entries.
+        try {
+          const payload = await snapFetch(SNAP_API.workspaces);
+          if (payload.ok !== true) {
+            setWorkspaceState({ rows: [], source: null, error: String(payload.error ?? 'HTTP error') });
+            return;
+          }
+          setWorkspaceState({
+            rows: Array.isArray(payload.value?.workspaces) ? payload.value.workspaces : [],
+            source: payload.value?.source ?? null,
+            error: payload.value?.source?.error ?? null,
+          });
+        } catch (error) {
+          setWorkspaceState({ rows: [], source: null, error: String(error?.message ?? error) });
+        }
+      }, []);
+
+      React.useEffect(() => {
+        void load();
+        void loadWorkspaces();
+        void snapFetch(SNAP_API.models)
+          .then((payload) => setCatalog(payload.ok === true ? payload.value : { available: false, groups: [], failures: [] }))
+          .catch(() => setCatalog({ available: false, groups: [], failures: [] }));
+      }, [load, loadWorkspaces]);
+
+      const act = React.useCallback(async (key, fn, after) => {
+        setBusy(key);
+        try {
+          const payload = await fn();
+          if (payload.ok !== true) setNotice(String(payload.error ?? ''));
+          else setNotice(after ?? t.settingsSaved);
+          await load();
+          // Membership changed: the join buttons have to flip to 已加入.
+          await loadWorkspaces();
+        } catch (error) {
+          setNotice(String(error?.message ?? error));
+        } finally {
+          setBusy('');
+        }
+      }, [load, loadWorkspaces, t.settingsSaved]);
+
+      const save = React.useCallback((patch) => {
+        const next = { ...(draft ?? {}), ...patch };
+        setDraft(next);
+        void act('save', () => snapFetch(SNAP_API.settings, patch));
+      }, [act, draft]);
+
+      if (draft === null) {
+        return h('div', { style: S.page }, h('div', { style: S.hint }, busy === '' ? '…' : t.busy));
+      }
+
+      const rules = draft.rules ?? {};
+      const interval = draft.interval ?? {};
+      const repos = Array.isArray(draft.repos) ? draft.repos : [];
+      const history = Array.isArray(draft.history) ? draft.history : [];
+
+      const numberRow = (label, hint, value, min, max, onCommit) => h('div', { style: { display: 'flex', flexDirection: 'column', gap: '4px' } },
+        h('div', { style: S.row },
+          h('span', { style: { ...S.label, flex: '1 1 200px' } }, label),
+          h('input', {
+            style: { ...S.input, ...S.num },
+            type: 'number', min, max, value,
+            onChange: (event) => {
+              const raw = event.target.value;
+              setDraft({ ...draft, __pending: { ...(draft.__pending ?? {}), [label]: raw } });
+            },
+            onBlur: (event) => onCommit(Number(event.target.value)),
+          }),
+        ),
+        hint === '' ? null : h('div', { style: S.hint }, hint),
+      );
+
+      return h('div', { style: S.page },
+        h('div', null,
+          h('div', { style: { ...S.h2, fontSize: '15px', marginBottom: '4px' } }, t.title),
+          h('div', { style: S.hint }, t.subtitle),
+        ),
+
+        // ── master switch ──
+        h('div', { style: S.card },
+          h('div', { style: S.row },
+            h('span', { style: { ...S.label, flex: '1 1 200px' } }, t.master),
+            h('button', {
+              type: 'button',
+              style: switchStyle(draft.enabled === true),
+              'aria-pressed': draft.enabled === true,
+              disabled: busy !== '',
+              onClick: () => save({ enabled: draft.enabled !== true }),
+            }, h('span', { style: knobStyle(draft.enabled === true) })),
+          ),
+          h('div', { style: S.hint }, t.masterHint),
+        ),
+
+        // ── model ──
+        h('div', { style: S.card },
+          h('div', { style: S.h2 }, t.model),
+          h('div', { style: S.row },
+            h('select', {
+              style: S.input,
+              value: `${draft.model?.provider ?? ''}|${draft.model?.model ?? ''}`,
+              disabled: busy !== '' || !catalog || catalog.available !== true,
+              onChange: (event) => {
+                const [provider, model] = String(event.target.value).split('|');
+                save({ model: { provider: provider ?? '', model: model ?? '' } });
+              },
+            },
+              h('option', { value: '|' }, t.modelAuto),
+              ...((catalog?.groups ?? []).map((group) => h('optgroup', { label: group.name },
+                ...group.models.map((model) => h('option', {
+                  key: `${group.id}|${model.id}`,
+                  value: `${group.id}|${model.id}`,
+                }, model.name)),
+              ))),
+            ),
+          ),
+          h('div', { style: S.hint },
+            !catalog || catalog.available !== true
+              ? t.modelUnavailable
+              : (catalog.failures ?? []).length > 0
+                ? `${t.modelFailed} ${catalog.failures.map((row) => row.name || row.id).join('、')}`
+                : t.modelHint),
+          h('div', { style: S.row },
+            h('span', { style: { ...S.label, flex: '1 1 200px' } }, t.modelLlm),
+            h('button', {
+              type: 'button',
+              style: switchStyle(draft.messageLlm === true),
+              'aria-pressed': draft.messageLlm === true,
+              disabled: busy !== '',
+              onClick: () => save({ messageLlm: draft.messageLlm !== true }),
+            }, h('span', { style: knobStyle(draft.messageLlm === true) })),
+          ),
+        ),
+
+        // ── gates ──
+        h('div', { style: S.card },
+          h('div', { style: S.h2 }, t.gates),
+          numberRow(t.minLines, t.minLinesHint, rules.minChangedLines ?? 100, 0, 1000000,
+            (value) => save({ rules: { minChangedLines: value } })),
+          numberRow(t.minBinary, t.minBinaryHint, rules.minBinaryFiles ?? 1, 0, 1000,
+            (value) => save({ rules: { minBinaryFiles: value } })),
+          numberRow(t.quiet, t.quietHint, rules.writeQuietSeconds ?? 90, 0, 3600,
+            (value) => save({ rules: { writeQuietSeconds: value } })),
+          numberRow(t.maxDefer, t.maxDeferHint, rules.maxDeferMinutes ?? 15, 0, 1440,
+            (value) => save({ rules: { maxDeferMinutes: value } })),
+        ),
+
+        // ── rhythm ──
+        h('div', { style: S.card },
+          h('div', { style: S.h2 }, t.rhythm),
+          numberRow(t.minMinutes, '', interval.minMinutes ?? 10, 1, 1440,
+            (value) => save({ interval: { minMinutes: value } })),
+          numberRow(t.maxMinutes, t.rhythmHint, interval.maxMinutes ?? 60, 1, 1440,
+            (value) => save({ interval: { maxMinutes: value } })),
+        ),
+
+        // ── repositories ──
+        h('div', { style: S.card },
+          h('div', { style: S.h2 }, t.repos),
+          repos.length === 0 ? h('div', { style: S.hint }, t.noRepos) : null,
+          ...repos.map((repo) => {
+            const owner = repo.owner?.by;
+            const ownerText = owner === 'daemon' ? t.ownerDaemon
+              : owner === 'plugin' ? t.ownerPlugin
+                : owner === 'other' ? t.ownerOther : '';
+            return h('div', { key: repo.repoRoot, style: S.repo },
+              h('div', { style: S.path }, repo.name ? `${repo.name} · ${repo.repoRoot}` : repo.repoRoot),
+              h('div', { style: S.meta },
+                [
+                  repo.branch ? `${t.branch} ${repo.branch}` : '',
+                  repo.pending ? `${t.pending} ${repo.pending.files} ${t.files} · +${repo.pending.added}/-${repo.pending.deleted}` : t.empty,
+                  ownerText ? `· ${ownerText}` : '',
+                  repo.lastResult ? `· ${repo.lastResult.action}${repo.lastResult.reason ? `/${repo.lastResult.reason}` : ''}` : '',
+                  // How long the current batch has been waiting is the answer to
+                  // "why has nothing been committed" — surface it while it is high.
+                  (repo.deferMinutes ?? 0) >= 1 ? `· ${t.waitingFor} ${repo.deferMinutes} ${t.minutesShort}` : '',
+                  repo.lastResult?.detail ? `· ${repo.lastResult.detail}` : '',
+                ].filter(Boolean).join('  '),
+              ),
+              repo.error !== '' ? h('div', { style: S.warn }, `${t.lasterr}: ${repo.error}`) : null,
+              h('div', { style: S.row },
+                h('button', {
+                  type: 'button', style: S.btn, disabled: busy !== '',
+                  onClick: () => act(`check:${repo.repoRoot}`, () => snapFetch(SNAP_API.tick, { only: repo.repoRoot })),
+                }, t.checkNow),
+                h('button', {
+                  type: 'button', style: S.btn, disabled: busy !== '',
+                  onClick: () => act(`commit:${repo.repoRoot}`, () => snapFetch(SNAP_API.commit, { repoRoot: repo.repoRoot })),
+                }, t.commitNow),
+                h('button', {
+                  type: 'button', style: S.btn, disabled: busy !== '',
+                  onClick: () => act(`toggle:${repo.repoRoot}`, () => snapFetch(SNAP_API.toggle, { repoRoot: repo.repoRoot, enabled: repo.enabled !== true })),
+                }, `${t.enableRepo}: ${repo.enabled ? '✓' : '—'}`),
+                h('button', {
+                  type: 'button', style: S.btnDanger, disabled: busy !== '',
+                  onClick: () => {
+                    if (typeof window !== 'undefined' && typeof window.confirm === 'function' && !window.confirm(t.confirmRemove)) return;
+                    void act(`remove:${repo.repoRoot}`, () => snapFetch(SNAP_API.remove, { repoRoot: repo.repoRoot }));
+                  },
+                }, t.remove),
+              ),
+            );
+          }),
+          h('div', { style: S.row },
+            h('input', {
+              style: S.input,
+              placeholder: t.addPlaceholder,
+              value: pathInput,
+              onChange: (event) => setPathInput(event.target.value),
+            }),
+            h('label', { style: { ...S.meta, display: 'flex', alignItems: 'center', gap: '5px' } },
+              h('input', { type: 'checkbox', checked: initOn, onChange: (event) => setInitOn(event.target.checked) }),
+              t.initWith,
+            ),
+            h('button', {
+              type: 'button', style: S.btn, disabled: busy !== '' || pathInput.trim() === '',
+              onClick: () => act('add', () => snapFetch(SNAP_API.add, { repoRoot: pathInput.trim(), init: initOn }), t.settingsSaved),
+            }, t.add),
+          ),
+        ),
+
+        // ── add from the sidebar's workspaces ──
+        //
+        // The workspace row's `⋯` menu is shell-owned and has no plugin seat, so the
+        // one-click add lives here — over the SAME list the sidebar renders, which is
+        // what makes it feel like "the workspace I already have" rather than a path box.
+        h('div', { style: S.card },
+          h('div', { style: S.h2 }, t.fromWorkspace),
+          h('div', { style: S.hint }, t.fromWorkspaceHint),
+          workspaceState === null
+            ? h('div', { style: S.hint }, '…')
+            : workspaceState.error !== null && workspaceState.error !== undefined
+              // A read failure is NOT "you have no workspaces". Say which file was
+              // tried, so a wrong DSH_HOME is visible instead of silent.
+              ? h('div', { style: S.warn },
+                `${t.fromWorkspaceError}: ${workspaceState.error}`,
+                workspaceState.source?.file ? `（${workspaceState.source.file}）` : '')
+              : workspaceState.rows.length === 0
+                ? h('div', { style: S.hint },
+                  t.fromWorkspaceEmpty,
+                  workspaceState.source?.file ? `（${workspaceState.source.file}）` : '')
+                : h('div', { style: { display: 'flex', flexDirection: 'column', gap: '6px' } },
+                  ...workspaceState.rows.map((ws) => h('div', {
+                  key: ws.id || ws.path,
+                  style: { ...S.repo, flexDirection: 'row', alignItems: 'center', gap: '10px', flexWrap: 'wrap' },
+                },
+                  h('div', { style: { flex: '1 1 240px', minWidth: 0 } },
+                    h('div', { style: S.path }, ws.title),
+                    h('div', { style: S.meta }, `${ws.path} · ${ws.sessions} ${t.workspaceSessions}`),
+                  ),
+                  ws.tracked
+                    ? h('span', { style: { ...S.meta, flex: '0 0 auto' } }, t.workspaceJoined)
+                    : h('button', {
+                      type: 'button',
+                      style: { ...S.btn, flex: '0 0 auto' },
+                      disabled: busy !== '',
+                      onClick: () => act(
+                        `join:${ws.path}`,
+                        () => snapFetch(SNAP_API.add, { repoRoot: ws.path }),
+                        t.settingsSaved,
+                      ),
+                    }, t.workspaceJoin),
+                )),
+              ),
+        ),
+
+        // ── history ──
+        h('div', { style: S.card },
+          h('div', { style: S.h2 }, t.history),
+          history.length === 0 ? h('div', { style: S.hint }, t.noHistory) : null,
+          ...history.slice(0, 12).map((row, index) => h('div', {
+            key: `${row.sha ?? index}`,
+            style: S.listItem,
+          },
+            h('span', { style: { flex: '0 0 auto' } }, String(row.short ?? '')),
+            h('span', { style: { flex: '1 1 auto', color: 'var(--dsw-alias-label-primary,#eee)' } }, String(row.subject ?? '')),
+            row.forced === true ? h('span', { style: { flex: '0 0 auto', color: 'var(--dsw-alias-label-warn,#d8a13a)' } }, t.forced) : null,
+            h('span', { style: { flex: '0 0 auto' } }, `+${row.added ?? 0}/-${row.deleted ?? 0}`),
+          )),
+        ),
+
+        notice === '' ? null : h('div', { style: S.hint }, notice),
+      );
+    }
+
+    const SNAPSHOT_SECTION_ID = `${NS}-snapshots`;
+    /** Settings nav position: after 开机自启动 (66), before MCP 连接器 (80). */
+    const SNAPSHOT_SECTION_ORDER = 68;
 
     return {
       inject: ['slots'],
@@ -456,6 +1122,13 @@ window.__ModuleLoader__.load({
           sessionsService = scope.sessions;
           ctx.effect(() => () => { sessionsService = null; });
         });
+        // `uiWorkspace` is the same deferred shape: absent on a shell that has no
+        // workspace layer, and the handoff button degrades to an explanatory tooltip
+        // rather than disappearing.
+        ctx.inject(['uiWorkspace'], (scope) => {
+          workspaceService = scope.uiWorkspace;
+          ctx.effect(() => () => { workspaceService = null; });
+        });
         ctx.slots.inject('conversation.composer.dock', () => ctx.slots.register({
           name: 'conversation.composer.dock',
           id: NS,
@@ -463,6 +1136,19 @@ window.__ModuleLoader__.load({
           // 10; sit after both so nothing shipped gets pushed left.
           order: 12,
         }, ContinueButton));
+        // The snapshot page must never take the pill down with it: a throw inside
+        // the settings registration is caught so a host whose slot shape differs
+        // still keeps the button.
+        try {
+          ctx.slots.inject('settings.section', () => ctx.slots.register({
+            name: 'settings.section',
+            id: SNAPSHOT_SECTION_ID,
+            order: SNAPSHOT_SECTION_ORDER,
+            label: () => pickSnapCopy().nav,
+          }, SnapshotPage));
+        } catch (error) {
+          console.error(`[${NS}] 设置页注册失败：`, error);
+        }
       },
     };
   },

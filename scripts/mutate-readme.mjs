@@ -37,7 +37,11 @@ const MUTATIONS = [
   {
     name: 'a config key is added but left undocumented',
     catches: 'every Config key is documented in the README table',
-    apply: (text) => text.replace(/^\| `netCheckIntervalMs`.*\n/m, ''),
+    // [^\n] rather than .*: this file uses CRLF, and `.` never matches \r (it is
+    // a line terminator in JS), so `.*\n` silently failed to match every row and
+    // the mutation reported ANCHOR NOT FOUND — blaming the gate for the runner's
+    // own line-ending assumption.
+    apply: (text) => text.replace(/^\| `netCheckIntervalMs`[^\n]*\n/m, ''),
   },
   {
     name: 'the table names a key the schema rejects',
