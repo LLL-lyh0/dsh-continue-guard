@@ -1,7 +1,7 @@
 {
   "name": "dsh-continue-guard",
   "version": "0.4.0",
-  "description": "一键「继续」：在输入栏提供一键续跑意外中断的会话；常驻网络监测，网一回来 2 秒内自动续跑；宿主重启（含正常关机）后接上被进程退出打断、没跑完的回合。One-click continue for interrupted sessions, with a resident link monitor that resumes within seconds of the network returning and startup recovery for turns a host restart left unfinished.",
+  "description": "一键「继续」：在输入栏续跑意外中断的会话，常驻网络监测，网一回来几秒内自动续跑，宿主重启后接上没跑完的回合；一键「交接」：在同项目开新会话并预填「交接（原会话 id）」；工作快照：按改动量自适应节奏把工作树提交成可读的 git 历史，提交信息由模型总结、统一 Conventional Commits。One-click continue for interrupted sessions, one-click handoff into a fresh session in the same workspace, and adaptive work snapshots committed with model-written messages.",
   "type": "module",
   "license": "MIT",
   "keywords": [
