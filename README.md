@@ -118,6 +118,33 @@ Host 侧另有一条兜底通路（`POST /resume`，署名 `plugin:dsh-continue-
 
 ---
 
+### 5.5 会话级自动触发（定时 / 本轮回复结束后）
+
+除了「继续」，插件还提供一种**会话级绑定**的自动触发器：给当前会话挂一条提示词，到点、或本轮模型回复正常结束后，自动把这条提示词发回**同一个会话**。模型自己也可以调用工具创建/取消/查看（供长任务自排后续步骤），用户则随时能在输入栏看到并取消。
+
+- **两种触发方式**：`timer`（定时，到点只触发一次）与 `turn_end`（本轮正常完成、会话结束回复后触发一次）。手动停止、报错、输出截断、被销毁的回合都**不算**完成，不会触发 `turn_end`。
+- **触发提示词**：创建时必填，触发时原样投递。投递走和自动续跑同一条链路（`agent.followup()`，没有活跃 Agent 时经 `sessionController.resolveAgent` 重新打开），消息署名 `plugin:dsh-continue-guard`，**绝不冒充真人输入**。
+- **模型工具（3 个）**：`continue_trigger_create`（`kind` + `prompt`，定时给 `afterSeconds` 或 ISO-8601 `at`；会话 id 只取调用方自己的 `exec.agent.session`，不接受参数传入）、`continue_trigger_cancel`（只能取消本会话的任务）、`continue_trigger_list`（只看本会话）。
+- **用户管理面板**：输入栏停靠区「继续」「交接」旁边多一颗 **⏱ 自动触发** 药丸，带本会话待触发数量角标；点开是管理面板——列出本会话所有待触发任务（类型、计划时间或重试状态、备注、提示词摘要）与取消按钮，底部是添加表单（选定时/回复结束后、等待时间与单位、备注、提示词）。轮询刷新，发送/取消后立即可见。
+- **持久化**：任务存在 `$DSH_HOME/storages/dsh-continue-guard/triggers.json`（与工作快照的 `repos.json` 同目录），原子写入、重启后恢复；定时器按最早到期时间只挂一个，超长等待按 2^31-1 ms 分段重挂。
+- **失败处理**：投递失败（例如会话打不开、消息被拒）按 5s → 10s → 20s 指数退避重试，最多 4 次，之后记入历史为 `failed`，面板可见原因；成功记入历史为 `sent`。
+- **数量限制**：全局最多 200 条待触发、单会话最多 30 条，避免失控。
+- **路由**：`GET /api/dsh-continue-guard/triggers`、`POST /triggersCreate`、`POST /triggersCancel`，沿用同一个来源校验；不依赖循环驱动器（`agents`）或工具注册表（`tools`），缺失时对应能力降级、其余照常。
+
+### 5.6 重启入口（桌面端「应用」菜单）
+
+桌面端：重启入口位于窗口左上角 **应用** 菜单下拉列表的末端、**退出** 的下一项，标签为 **重启**。点击后由 Electron 原生流程执行 `app.relaunch()`，并沿用应用自身的 `quitWithoutConfirmation()` 走正常退出收尾（等待 Host 与后台任务安全关闭后重新启动），不是直接杀进程。该入口来自安装包 `resources/app.asar` 中 `lib/main.js` 的 `applicationItems()` 菜单模板，随「应用」菜单一起响应中文 / 英文等界面语言（英文为 `Restart`）。
+
+- **为什么不在插件里加进原生菜单**：DSH 0.3.x 没有向插件开放 Electron 原生主菜单 / 标题栏菜单的扩展点；桌面端的「应用」菜单是在 Electron 主进程里构造的，所以只能通过给 `app.asar` 的菜单模板打一处最小补丁实现。
+- **可复用补丁脚本**：`scripts/patch-native-restart-menu.mjs` 用普通 Node 直接按偏移改 asar 头部与数据（同步更新所有后续文件 offset、`main.js` size 与 SHA-256 integrity），不依赖 Electron 的 `fs` 视图。它会在改前自动备份 `app.asar.bak-original-menu`，落盘前先校验临时包（0 越界、哈希一致、提取出的 `main.js` 语法通过）再写入。用法：
+  ```powershell
+  $node = "C:\Users\TGL\AppData\Local\Programs\DeepSeek Harness\resources\runtime\primary-runtime\dependencies\node\bin\node.exe"
+  & $node D:\DeepSeekHarness\dsh-continue-guard\scripts\patch-native-restart-menu.mjs --check-only
+  & $node D:\DeepSeekHarness\dsh-continue-guard\scripts\patch-native-restart-menu.mjs --apply     # 升级/重装后重打
+  & $node D:\DeepSeekHarness\dsh-continue-guard\scripts\patch-native-restart-menu.mjs --revert    # 恢复官方原包
+  ```
+- **升级会覆盖**：后续执行应用更新或重装会还原官方 `app.asar`，届时用上面的 `--apply` 重打一次即可；`--revert` 会用备份完整还原（回退校验 `ok:true, patched:false`）。
+- **插件内的重启按钮仍在**：输入栏下方的停靠区（「继续」「交接」「自动触发」旁边）原本的 **重启** 按钮仍保留，但默认关闭，避免与菜单入口重复；如需启用，在 `cordis.patch.yml` 的插件配置里设 `restartEnabled: true`。它内部使用 `lib/restart.js`（纯 Node 内置模块，跨 `wscript`/PowerShell 的完全退出并重启助手，HTTP `POST /restartApp` 仍要求 `confirm: true` 及 loopback/Origin 校验）。
 ### 6. 工作快照：把改动按节奏提交成可读的历史
 
 插件还会按改动量自适应地往你指定的仓库提交快照。**默认关闭**，装完不会自己提交；打开入口是「设置 → 工作快照」。
@@ -148,6 +175,8 @@ autosave: dsh-continue-guard · 2026-12-08T08:00:00.000Z
 ```
 
 提交者身份取自该仓库自己的 `git config user.name/user.email`——工作机和个人机因此各记各的；仓库没配身份就不写这一行，交给 `git commit` 自己决定。
+
+**本地提交失败不再变成弹窗循环**：Windows 打开 `core.autocrlf=true` 时，`git add` 会把 `warning: ... LF will be replaced by CRLF ...` 先打到 stderr，真正的错误（例如 `.dsh/tmp/…/Cookies` 被正运行的 Chrome 锁住 → `Permission denied`）在下一行。以前只取第一行，于是面板把警告当失败原因、每 30 秒重弹一次「即将提交」，又必然失败。现在错误摘要跳过 `warning:` 并优先取 `fatal:`/`error:` 行；失败一次就清掉 hold，把连续失败次数和 `retryAt` 落盘，按 3 → 6 → 12 … 分钟（封顶 60 分钟）退避，期间正常 tick 只报 `retrying`、不再弹窗；退避到点后的重试直接提交（不再重复通知），成功或工作区清空即清零。手动「立即提交」照常绕过退避。注意插件仍按你的 `.gitignore` 工作：被锁且未忽略的文件会让整次 `git add` 失败，处理办法是把它移出版本跟踪并写进 `.gitignore`（WordWorld 的 `.dsh/tmp/` 已这样处理）。
 
 **与 GitAutoManager 共存**：插件用自己的 `autosave-plugin.lock`，提交前先看 `autosave-daemon.lock`——那台守护进程活着就跳过该仓库并在面板写明「GitAutoManager 托管」。**绝不复用那个锁名**：Unity 拉起器读它、超过 24 小时会 `KillQuietly(pid)`，而本插件的 pid 是 DSH 自己。
 
@@ -227,10 +256,11 @@ dsh plugin add link:./dsh-continue-guard
 | `startupResume` | `true` | 启动时是否扫描近期会话、接上被进程退出打断的回合 |
 | `startupResumeWithinMs` | `86400000` | 只回看这么久以内的会话（默认 1 天） |
 | `startupResumeLimit` | `3` | 一次启动最多自动接起几个会话 |
-| `startupReadyTimeoutMs` | `30000` | 唤醒前最多等预注册表多久；超时也照常唤醒（等死人比早起更糟） |
-| `startupReadyPollMs` | `500` | 等预设注册表时的轮询间隔 |
+| `startupReadyTimeoutMs` | `30000` | 唤醒前最多等该会话自己的预设挂载并可用多久（注册表里只有别的预设、目标缺失或标记为 broken 都不算就绪）；超时也照常唤醒（等死人比早起更糟） |
+| `startupReadyPollMs` | `500` | 等预设注册表 / 目标预设时的轮询间隔 |
 | `startupToolWatchdogMs` | `10000` | 唤醒后回读该会话首个请求的工具数；≤2 个就记一条告警（0 关闭） |
 | `pill` / `showReason` | `true` / `true` | 按钮外观；是否把原因写进 hover 提示 |
+| `restartEnabled` | `false` | 在输入栏下方显示「重启」按钮（可选；桌面端默认改用「应用」菜单里的「重启」） |
 | `verbose` | `false` | 排查「为什么没自动继续」时打开 |
 
 `probeUrls` 值得按环境改：某些网络会拦这些域名，探测连不上就会被当成「还没联网」。为此监测有一条**旁证**通路：只要有一个回合**正常跑完**（`turn/end` 且 `kind: completed`），就说明链路是通的，探测的结论会被它推翻。这条不是补丁而是必需——本机走的是自带 CA 的 TLS 终结加速器，裸 `fetch` 去探 `api.deepseek.com` 可能因为证书校验失败而永远「不可达」，只看探测结果会永远不续跑。
@@ -251,14 +281,14 @@ dsh plugin add link:./dsh-continue-guard
 
 ## 验证
 
-五道门禁，全部离线可跑，`npm test` 一次跑完（285 项）：
+五道门禁，全部离线可跑，`npm test` 一次跑完（346 项）：
 
 ```bash
-node scripts/verify-host.mjs        # 89 项决策规则 + 启动恢复 + 网络监测（虚拟时钟 + 假 agent）
-node scripts/verify-client.mjs      # 35 项按钮状态机 + 一键交接 + 提交提示（VM + React 桩 + 假宿主）
-node scripts/verify-bundle.mjs      # 32 项静态接线检查
-node scripts/verify-mount.mjs       # 44 项挂载与端到端投递（假 ctx + 真路由 + 假网络 + 启动恢复）
-node scripts/verify-autocommit.mjs  # 85 项快照：仓库锁 + 两道门 + 间隔 + 提交信息 + 提示窗 + 工作区列表
+node scripts/verify-host.mjs        # 104 项决策规则 + 启动恢复 + 网络监测 + 自动触发 + 重启助手（虚拟时钟 + 假 agent）
+node scripts/verify-client.mjs      # 50 项按钮状态机 + 一键交接 + 提交提示 + 自动触发面板 + 重启确认（VM + React 桩 + 假宿主）
+node scripts/verify-bundle.mjs      # 38 项静态接线检查（含触发工具/路由、重启路由接线）
+node scripts/verify-mount.mjs       # 62 项挂载与端到端投递（假 ctx + 真路由 + 假网络 + 启动恢复 + 自动触发 + 重启路由）
+node scripts/verify-autocommit.mjs  # 92 项快照：仓库锁 + 两道门 + 间隔 + 提交信息 + 提示窗 + 失败退避 + 工作区列表
 ```
 
 外带一道 meta 门禁（`node scripts/check-readme-counts.mjs`，也在 `npm test` 里）：它把上面四个脚本真跑一遍，解析各自实际执行的项数，和本节引用的数字逐个比对，**对不上就转红**。加它是因为这些数字原来是手写的，已经悄悄漂过一次（写着 89、实际 100）——需要人记得更新的数字迟早是错的，而错掉的数字会让整段验证说明看起来像套话，于是真门禁也会被一起忽略。
@@ -283,11 +313,15 @@ node scripts/verify-autocommit.mjs  # 85 项快照：仓库锁 + 两道门 + 间
 >
 > 还有一条**门禁自己的**缺陷，是 mutation 抓出来的：`verify-mount` 之前没有设置 `DSH_HOME`，于是 `apply()` 里的启动恢复扫描读的是**跑测试那个人的真实 `<home>/sessions`**。以前恰好没有可续跑的会话，所以看不出问题；上面那个 `interrupted` 修复一落地，真实会话里就多出一个可续跑的，它在挂载时被唤醒、顺手探测了一下网络——就这一次 `fetch`，让「挂载时必须先问一次网络」这条断言在**mount 检查被删掉**的情况下依然成立，门禁在变异体上变绿了。现在那道门禁用自己的一次性 `DSH_HOME`（只含它要用到的会话日志），并额外有一条断言把这件事钉死：`DSH_HOME` 必须是隔离目录、且挂载时**不许唤醒任何东西**。教训是通用的：门禁不能依赖运行者的机器状态，否则它会以「另一个原因」通过，而这正是 mutation 要抓的东西。
 
+> **2026-12-17：就绪闸从「注册表非空」收紧为「该会话自己的预设已挂上且没有 `broken`」。** 历史日志里多次出现：`dsh-continue-guard` 自动续跑后，`request/header` 的工具从 87 个掉到 66 个，`subagent` / `subagent_fork` / `read` / `write` / `sh` / `find` 在同一刻被 `developer/message` 的 `tool-removal` 摘掉，随后真实调用返回 `Error: unknown tool "subagent"`。预设是按声明顺序逐个 eager-load 的：旧闸在 `rows.length > 0`（通常 `standard` 先到）时放行，排在后面的 `work` 可能还没注册，或注册了但随后被卸载重建——被唤醒的 agent 绑定的那一代工具层就跟着没了。现在 `isReady` 从会话日志的 `session.agentPreset`（首帧）和尾部 `agent-preset/selected` 读出该会话的预设，轮询到它出现在 `registry.list()` 且 `broken` 为空才放行，超时仍 fail-open 并打印最后看到的状态。`verify-mount` 新增 4 条：只列 `standard` 时不得唤醒 `work` 会话、目标预设 `broken` 时不得放行、超时后照常唤醒并记录预设名、没有预设名的旧日志仍走原「注册表非空」快速路径。
+
 ## 结构
 
 ```
-index.js            Host：中断判定、续跑预算、探测、HTTP 路由、plugin entry
-client.js           Client：composer 停靠区两颗按钮（继续 / 交接）+ 设置页「工作快照」(__ModuleLoader__ 懒工厂)
+index.js            Host：中断判定、续跑预算、探测、HTTP 路由、plugin entry；触发工具 continue_trigger_* 注册与工具定义
+lib/restart.js      一键重启：桌面进程关系识别、无窗口脱离助手脚本（先全杀再起新进程）
+lib/triggers.js     会话级自动触发：TriggerManager（定时 / turn_end、持久化、退避重试、单一定时器）
+client.js           Client：composer 停靠区（继续 / 交接 / 自动触发 ⏱）+ 设置页「工作快照」+ 自动触发管理面板 (__ModuleLoader__ 懒工厂)
 cordis.patch.yml    插入插件行 + 全部可调参数
 locale/{zh,en}.json Plugin Manager 显示的标题与描述
 icon.svg            原创图标（断开的环 + 播放楔形）
@@ -305,8 +339,8 @@ lib/
     llm.js              模型目录（与会话选择器同源）+ 一次生成调用
     engine.js           编排：tick / commitNow / 增删启停 / 设置
 scripts/
-  verify-host.mjs       89 项：中断判定、续跑预算、启动恢复、常驻网络监测、尾部读窗（虚拟时钟 + 假 session 日志）
-  verify-client.mjs     30 项：按钮状态机 + 一键交接（VM + React 桩 + 假宿主）
+  verify-host.mjs       101 项：中断判定、续跑预算、启动恢复、常驻网络监测、尾部读窗、自动触发（虚拟时钟 + 假 session 日志）
+  verify-client.mjs     46 项：按钮状态机 + 一键交接 + 自动触发面板（VM + React 桩 + 假宿主）
   verify-bundle.mjs     31 项：静态接线 / 注入形状 / 服务调用形状 / 署名红线
   verify-mount.mjs      43 项：挂载与端到端投递（假 ctx + 真路由 + 假网络 + 启动恢复）
   verify-autocommit.mjs 69 项：仓库锁、两道门、间隔、提交信息、工作区列表（真临时 git 仓库）

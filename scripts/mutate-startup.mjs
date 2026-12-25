@@ -47,16 +47,18 @@ const MUTATIONS = [
     catches: 'the gate must settle before the wake',
   },
   {
-    // THE SHIPPED BUG. `ctx.agents` is the AgentRegistry FACADE, which supplies
-    // `ownerCtx` itself; passing a context first makes `options` the context,
-    // `options.resumeSessionId` undefined, and the resume dies on a schema check
-    // before it ever opens the log.
-    name: 'the wake hands the service a context as if it were the loop (two-argument resume)',
+    // THE 2026-12-10 P0. Waking via a bare `agents.resume({resumeSessionId})`
+    // publishes an agent with NO preset tool layer (no setup → no presets.mount),
+    // so every tool call answers "unknown tool" for the rest of the session.
+    // The fix routes the wake through `sessionController.resolveAgent()`. Forcing
+    // the controller to undefined falls back to the old bare resume; the mount
+    // gate (which now checks the woken agent carries presetTools) must go red.
+    name: 'the wake skips sessionController and publishes a tool-less agent',
     file: INDEX,
-    from: '        await scope.agents.resume({ resumeSessionId: sessionId });',
-    to: '        await scope.agents.resume(scope, { resumeSessionId: sessionId });',
+    from: "        const controller = typeof scope.get === 'function'\n          ? scope.get('sessionController')\n          : undefined;",
+    to: '        const controller = undefined;',
     gate: 'verify-mount.mjs',
-    catches: 'through the service contract',
+    catches: 'preset tool layer',
   },
   {
     // The SAME defect, judged by the STATIC gate instead of the behavioural one.
@@ -154,10 +156,10 @@ const MUTATIONS = [
     catches: 'the scan never races a session that is already running',
   },
   {
-    name: 'the scan ignores its cap and wakes every session in the window',
+    name: 'the scan ignores its wake cap and opens every session at boot',
     file: INDEX,
-    from: '    if (summary.resumed >= limit) break;',
-    to: '    if (false) break;',
+    from: '    if (summary.resumed >= limit) {',
+    to: '    if (false) {',
     gate: 'verify-host.mjs',
     catches: 'the scan obeys its cap and its switches',
   },
@@ -183,10 +185,20 @@ const MUTATIONS = [
   {
     name: 'reopening is retried on every gate instead of on a schedule',
     file: INDEX,
-    from: '    if (this.now() < state.wakeAt) return;',
-    to: '    if (false) return;',
+    // BOTH holds must go: `revive` guards a direct call, and the queue pump
+    // guards the scheduled path. Removing either alone leaves the other one
+    // enforcing the backoff, so a single-point mutation is unobservable here.
+    edits: [
+      ['    if (this.now() < state.wakeAt) return;', '    // mutated: no direct-path hold'],
+      [
+        '      if (this.now() < state.wakeAt) {\n        this.startupQueue.push(sessionId);\n        continue;\n      }',
+        '      // mutated: no queue-path hold',
+      ],
+    ],
     gate: 'verify-host.mjs',
-    catches: 'reopening is spaced, not retried on every gate',
+    // The observable is the spacing of reopen attempts: with the hold ignored the
+    // queue pump burns every attempt in one beat instead of waiting between them.
+    catches: 'wait out its backoff',
   },
   {
     name: 'the boot scan keeps no record of what it did',

@@ -11,7 +11,7 @@
  * Run: node scripts/verify-mount.mjs
  */
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { zstdCompressSync } from 'node:zlib';
@@ -61,10 +61,11 @@ process.on('exit', () => {
 
 // ── a fake Harness ──────────────────────────────────────────────────────────
 
-function makeAgent(sessionId, status = 'idle') {
+function makeAgent(sessionId, status = 'idle', presetTools = true) {
   const agent = {
     session: { id: sessionId },
     status,
+    presetTools,
     inbox: { nextTurn: [], nextStep: [] },
     followups: [],
     followup(message) {
@@ -76,9 +77,12 @@ function makeAgent(sessionId, status = 'idle') {
   return agent;
 }
 
-function makeHarness() {
+function makeHarness(harnessOptions = {}) {
   const state = {
     agents: [],
+    presetList: harnessOptions.presetList ?? null,
+    presetListCalls: 0,
+    wakeOrder: [],
     routes: new Map(),
     disposers: [],
     listeners: new Map(),
@@ -100,6 +104,11 @@ function makeHarness() {
      * that only ever succeeds cannot reproduce the reported symptom.
      */
     failResume: 0,
+    // The host's sessionController.resolveAgent() runs composeAgent() →
+    // presets.mount(), so the agent it publishes carries the preset tool layer.
+    // A bare `agents.resume({resumeSessionId})` publishes one WITHOUT any setup.
+    // These fields make that difference observable (the P0 this gate now pins).
+    resolveAgentCalls: [],
   };
 
   const pluginContext = {
@@ -138,6 +147,9 @@ function makeHarness() {
     // options and `resumeSessionId` is undefined, exactly as in production.
     inject(names, fn) {
       state.injections.push(names);
+      // The mount harness models the loop-driver scope only; the optional tools
+      // inject (trigger tools) is recorded but gets no registry here.
+      if (!names.includes('agents')) return;
       const scope = {
         agents: {
           list: () => state.agents,
@@ -157,7 +169,7 @@ function makeHarness() {
               state.failResume -= 1;
               throw new Error(`session persistence for ${options.resumeSessionId} is not configured yet`);
             }
-            const agent = makeAgent(options.resumeSessionId);
+            const agent = makeAgent(options.resumeSessionId, 'idle', /* presetTools */ false);
             state.agents.push(agent);
             state.woken.push(options.resumeSessionId);
             // ...and announces it. `AgentRegistry.announce` dispatches a serial
@@ -189,7 +201,44 @@ function makeHarness() {
          */
         get(name) {
           if (name === 'agentPresets') {
+            if (typeof state.presetList === 'function') {
+              return {
+                list: async () => {
+                  state.presetListCalls += 1;
+                  const rows = state.presetList(state.presetListCalls);
+                  state.wakeOrder.push('presets:' + rows.map((row) => row.id + (row.broken ? '!' : '')).join(','));
+                  return rows;
+                },
+              };
+            }
             return { list: async () => [{ id: 'work', name: '工作模式', broken: null }] };
+          }
+          if (name === 'sessionController') {
+            return {
+              // The real SessionController.resolveAgent() resumes through
+              // composeAgent() → presets.mount(), so the published agent has the
+              // full preset tool layer. This is the path the plugin MUST use;
+              // a bare `agents.resume()` publishes an agent with no tools.
+              async resolveAgent(sessionId) {
+                state.resolveAgentCalls.push(sessionId);
+                state.wakeOrder.push('wake:' + sessionId);
+                if (state.agents.some((agent) => agent.session?.id === sessionId)) {
+                  return { agent: state.agents.find((agent) => agent.session?.id === sessionId) };
+                }
+                if (state.failResume > 0) {
+                  state.failResume -= 1;
+                  state.resumeCalls.push({ resumeSessionId: sessionId, via: 'sessionController' });
+                  throw new Error(`session persistence for ${sessionId} is not configured yet`);
+                }
+                const agent = makeAgent(sessionId, 'idle', /* presetTools */ true);
+                state.agents.push(agent);
+                state.woken.push(sessionId);
+                for (const listener of state.listeners.get('agent/created') ?? []) {
+                  await listener({ agent });
+                }
+                return { agent };
+              },
+            };
           }
           return undefined;
         },
@@ -242,6 +291,15 @@ const settle = () => new Promise((resolve) => setImmediate(resolve));
 async function settleDeep() {
   for (let i = 0; i < 6; i += 1) await settle();
 }
+/** Wait real time for the readiness gate's poll timers (they are wall-clock, not microtasks). */
+async function waitFor(predicate, timeoutMs = 4000) {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    if (predicate()) return true;
+    if (Date.now() >= deadline) return false;
+    await new Promise((resolve) => setTimeout(resolve, 15));
+  }
+}
 
 // ── mount ───────────────────────────────────────────────────────────────────
 
@@ -254,8 +312,12 @@ await check('webServer is a static inject, agents is deferred', async () => {
 await check('apply() mounts, injects the loop driver, and registers the route', async () => {
   const { pluginContext, state } = makeHarness();
   apply(pluginContext, {});
-  assert.equal(state.injections.length, 1, 'expected exactly one deferred inject');
-  assert.deepEqual(state.injections[0], ['agents'], 'only the loop driver is deferred');
+  // Two deferred injects: the loop driver (auto-resume core) and the optional
+  // tool registry (trigger tools). Neither is a static dependency, so a profile
+  // missing either still mounts the pill and its HTTP surface.
+  assert.equal(state.injections.length, 2, 'expected two deferred injects (agents + tools)');
+  assert.deepEqual(state.injections[0], ['agents'], 'the loop driver is deferred first');
+  assert.deepEqual(state.injections[1], ['tools'], 'the optional tool registry is deferred separately');
   assert.ok(state.routes.has('/api/dsh-continue-guard'), 'route was not registered');
 });
 
@@ -747,6 +809,76 @@ await check('an error the monitor measured as a dead link is resumed without the
   assert.match(String(agent.followups[0]?.content?.[0]?.text ?? agent.followups[0]), /继续/);
 });
 
+await check('resume waits for the session\'s own preset (not just a non-empty registry)', async () => {
+  // 2026-12-17：日志里 work 会话被唤醒后 subagent/read/sh 等被 tool-removal。
+  // 旧闸只等 rows.length > 0——standard 先注册就放行，而 work 还没挂完。
+  await withCrashedHome('session-own-preset', async () => {
+    wire.up = true;
+    const { pluginContext, state } = makeHarness({
+      presetList: (call) => call < 3
+        ? [{ id: 'standard', name: '标准', broken: null }]
+        : [{ id: 'standard', name: '标准', broken: null }, { id: 'work', name: '工作模式', broken: null }],
+    });
+    apply(pluginContext, { startupReadyPollMs: 40, startupReadyTimeoutMs: 4000 });
+    assert.ok(await waitFor(() => state.woken.length === 1), 'the work session must be woken once work is listed');
+    assert.deepEqual(state.woken, ['session-own-preset'], 'the work session must be woken once work is listed');
+    const firstPresets = state.wakeOrder.indexOf(state.wakeOrder.find((item) => item.startsWith('presets:')));
+    const wakeAt = state.wakeOrder.indexOf('wake:session-own-preset');
+    assert.ok(firstPresets !== -1 && wakeAt !== -1 && firstPresets < wakeAt, `preset must be inspected before waking: ${state.wakeOrder.join(' | ')}`);
+    assert.ok(state.presetListCalls >= 3, `the gate must keep polling while only standard is mounted (calls=${state.presetListCalls})`);
+    assert.ok(wakeAt > 0 && state.wakeOrder[wakeAt - 1].startsWith('presets:') && state.wakeOrder[wakeAt - 1].includes('work'),
+      `wake must fire only right after a registry read that lists the session's own preset: ${state.wakeOrder.join(' | ')}`);
+  }, 'work');
+});
+
+await check('resume waits while the session\'s own preset is listed as broken', async () => {
+  await withCrashedHome('session-broken-preset', async () => {
+    wire.up = true;
+    const { pluginContext, state } = makeHarness({
+      presetList: (call) => call < 3
+        ? [{ id: 'work', name: '工作模式', broken: 'missing service: shell' }]
+        : [{ id: 'work', name: '工作模式', broken: null }],
+    });
+    apply(pluginContext, { startupReadyPollMs: 40, startupReadyTimeoutMs: 4000 });
+    assert.ok(await waitFor(() => state.woken.length === 1), 'once work mounts cleanly the session is woken');
+    await settleDeep();
+
+    assert.ok(state.presetListCalls >= 3, `a broken preset must not count as ready (calls=${state.presetListCalls})`);
+    assert.deepEqual(state.woken, ['session-broken-preset'], 'once work mounts cleanly the session is woken');
+  }, 'work');
+});
+
+await check('the readiness gate eventually gives up so a dead preset cannot strand recovery', async () => {
+  await withCrashedHome('session-missing-preset', async () => {
+    wire.up = true;
+    const { pluginContext, state } = makeHarness({
+      presetList: () => [{ id: 'standard', name: '标准', broken: null }],
+    });
+    apply(pluginContext, { startupReadyPollMs: 30, startupReadyTimeoutMs: 250 });
+    await settleDeep();
+    assert.equal(state.woken.length, 0, 'nothing may be woken before the gate settles');
+    assert.ok(await waitFor(() => state.woken.length === 1, 3000), 'after the timeout the wake still proceeds (fail-open)');
+    assert.deepEqual(state.woken, ['session-missing-preset'], 'after the timeout the wake still proceeds (fail-open)');
+    assert.ok(state.logs.some((entry) => /等预设 work 超时/.test(entry.message)),
+      `the timeout must be logged with the preset name: ${state.logs.map((entry) => entry.message).join(' | ')}`);
+  }, 'work');
+});
+
+await check('a session with no preset named still wakes on the old non-empty registry gate', async () => {
+  await withCrashedHome('session-legacy-log', async () => {
+    wire.up = true;
+    const { pluginContext, state } = makeHarness({
+      presetList: () => [{ id: 'work', name: '工作模式', broken: null }],
+    });
+    apply(pluginContext, { startupReadyPollMs: 30, startupReadyTimeoutMs: 400 });
+    assert.ok(await waitFor(() => state.woken.length === 1, 3000), 'a legacy log without agentPreset must not wait for a named row');
+    await settleDeep();
+
+    assert.deepEqual(state.woken, ['session-legacy-log'], 'a legacy log without agentPreset must not wait for a named row');
+    assert.equal(state.presetListCalls, 1, 'the fast path takes exactly one registry read');
+  });
+});
+
 // ── startup recovery: the crash path goes through the real service ──────────
 // This section exists because the bug it pins shipped green through EVERY other
 // gate. The rules were right, the wiring was right, the fake was wrong: it stood
@@ -760,13 +892,13 @@ await check('an error the monitor measured as a dead link is resumed without the
  * A DSH_HOME holding one crashed session log: an open `turn/start` with no
  * matching `turn/end`, which is what a killed process leaves behind.
  */
-function makeCrashedHome(sessionId) {
+function makeCrashedHome(sessionId, preset = undefined) {
   const root = mkdtempSync(join(tmpdir(), 'dsh-guard-mount-'));
   const dir = join(root, 'sessions', '--proj--', sessionId);
   mkdirSync(dir, { recursive: true });
   const line = (event) => `${JSON.stringify(event)}\n`;
   const text = [
-    line({ type: 'session/start', seq: 1 }),
+    line({ type: 'session', version: 4, id: sessionId, ...(preset === undefined ? {} : { agentPreset: preset }) }),
     line({ type: 'turn/start', seq: 2, data: { turn: 1 } }),
     line({ type: 'step/start', seq: 3 }),
     line({ type: 'assistant/message', seq: 4, data: { text: 'working' } }),
@@ -777,8 +909,8 @@ function makeCrashedHome(sessionId) {
 }
 
 /** Point the plugin at a throwaway home for the duration of `fn`. */
-async function withCrashedHome(sessionId, fn) {
-  const home = makeCrashedHome(sessionId);
+async function withCrashedHome(sessionId, fn, preset = undefined) {
+  const home = makeCrashedHome(sessionId, preset);
   const previous = process.env.DSH_HOME;
   process.env.DSH_HOME = home;
   try {
@@ -799,14 +931,25 @@ await check('startup recovery wakes a dormant session through the service contra
     await settleDeep();
 
     assert.deepEqual(state.woken, ['session-crashed'],
-      `the crashed session must be woken through agents.resume; woke ${JSON.stringify(state.woken)}`);
-    assert.ok(state.resumeArity.length > 0, 'agents.resume must actually be called');
+      `the crashed session must be woken through the host recovery path; woke ${JSON.stringify(state.woken)}`);
+    // The wake must go through sessionController.resolveAgent(), which mounts the
+    // preset tool layer. A bare `agents.resume()` is a FALLBACK for hosts lacking
+    // that service — if it is used here, it must still be the one-argument facade.
     for (const arity of state.resumeArity) {
       assert.equal(arity, 1,
         'agents.resume takes ONE argument (options). Passing a context/owner first makes '
         + 'options.resumeSessionId undefined and the resume dies before touching the log.');
     }
-    assert.equal(state.resumeCalls[0].resumeSessionId, 'session-crashed');
+    if (state.resumeCalls.length > 0) {
+      assert.equal(state.resumeCalls[0].resumeSessionId, 'session-crashed');
+    }
+    assert.ok(state.resolveAgentCalls.includes('session-crashed'),
+      'the wake MUST go through sessionController.resolveAgent(): a bare agents.resume() '
+      + 'publishes an agent with no preset tool layer, and every tool call then answers '
+      + '"unknown tool" (measured on this machine: 219 such errors after guard resumes).');
+    const woken = state.agents.find((a) => a.session?.id === 'session-crashed');
+    assert.ok(woken && woken.presetTools,
+      'the woken agent must carry the preset tool layer; a tool-less resume is the P0 bug');
     assert.ok(state.logs.some((entry) => /启动恢复/.test(entry.message)),
       'the recovery must be visible in the log, not silent');
   });
@@ -827,6 +970,7 @@ await check('the session woken at startup is actually resumed, not merely reopen
     assert.deepEqual(state.woken, ['session-crashed-2']);
     const agent = state.agents.find((candidate) => candidate.session?.id === 'session-crashed-2');
     assert.ok(agent !== undefined, 'the wake must publish an agent, or nothing can deliver the resume');
+    assert.ok(agent.presetTools, 'the resumed agent must carry the preset tool layer, not a bare resume');
 
     await new Promise((resolve) => setTimeout(resolve, 250));
     assert.equal(agent.followups.length, 1, `expected exactly one resume message, got ${agent.followups.length}`);
@@ -850,11 +994,11 @@ await check('a host that refuses the wake at boot is retried until the session c
     // indistinguishable — a mutation of one of them would look unobservable.
     wire.up = false;
     const { pluginContext, state } = makeHarness();
-    // Two refusals: seeding the episode already goes through `evaluate`, which
-    // asks `revive` to reopen a session nothing is driving, and then the scan asks
-    // itself. After that the plugin must fall back to spaced retries instead of
-    // hammering a host that is still booting.
-    state.failResume = 2;
+    // ONE refusal. The scan makes exactly one wake attempt now (the seeding pass
+    // no longer asks separately — it queues the session instead), so a single
+    // failure is what "the host was not ready yet" looks like. The plugin must
+    // then fall back to spaced retries instead of hammering a booting host.
+    state.failResume = 1;
     apply(pluginContext, {
       resumeDelayMs: 40,
       minResumeDelayMs: 30,
@@ -866,8 +1010,13 @@ await check('a host that refuses the wake at boot is retried until the session c
     await settleDeep();
 
     assert.deepEqual(state.woken, [], 'the wake must not have succeeded while the host is still booting');
-    assert.equal(state.resumeCalls.length, 2,
-      `the scan must ask during seeding and once more for the wake, then wait (calls ${state.resumeCalls.length})`);
+    // ONE attempt, not two. Seeding an episode used to run `evaluate` → `revive`
+    // immediately, and the scan then asked again — two wake requests for one
+    // session, the second of which the real registry answers with
+    // "already registered". The session is now queued before seeding, so the
+    // seeding pass leaves it to the scan and only the scan asks.
+    assert.equal(state.resumeCalls.length, 1,
+      `a single wake attempt must be made for the session, then wait (calls ${state.resumeCalls.length})`);
     const listed = await request(state, '/list');
     const startup = listed.payload.value.startup;
     assert.equal(startup.done, true, 'the scan must publish what it did — no plugin log is persisted here');
@@ -1015,6 +1164,214 @@ await check('a host that refuses the wake at boot is retried until the session c
     const res = await request(state, '/reposNope');
     assert.equal(res.statusCode, 404, `status ${res.statusCode}`);
     assert.equal(res.payload.ok, false);
+  });
+}
+
+// ── session-bound automatic triggers (routes + tools + turn-end hook) ──────
+
+{
+  const { pluginContext, state } = makeHarness();
+  // Capture the optional tools inject too, with a registry double that records
+  // what the plugin registers.
+  const originalInject = pluginContext.inject;
+  const tools = [];
+  const toolScopes = [];
+  pluginContext.inject = (names, fn) => {
+    if (names.includes('tools')) {
+      state.injections.push(names);
+      const scope = {
+        tools: { register(tool) { tools.push(tool); return () => {}; } },
+        effect: pluginContext.effect,
+        logger: pluginContext.logger,
+      };
+      toolScopes.push(scope);
+      fn(scope);
+      return;
+    }
+    originalInject(names, fn);
+  };
+  apply(pluginContext, {});
+  const triggerFile = join(isolatedHome, 'storages', 'dsh-continue-guard', 'triggers.json');
+
+  await check('the tools inject registers create/cancel/list trigger tools', async () => {
+    const names = tools.map((tool) => tool.name).sort();
+    assert.deepEqual(names, ['continue_trigger_cancel', 'continue_trigger_create', 'continue_trigger_list']);
+    for (const tool of tools) {
+      assert.equal(typeof tool.description, 'string', tool.name + ' description');
+      assert.equal(tool.parameters.type, 'object', tool.name + ' parameters root');
+      assert.equal(typeof tool.output.render, 'function', tool.name + ' output render');
+      assert.equal(typeof tool.execute, 'function', tool.name + ' execute');
+      // presentCall must never throw on arbitrary args.
+      assert.doesNotThrow(() => tool.presentCall?.({ kind: 'timer', prompt: 'x' }));
+    }
+  });
+
+  const byName = (name) => tools.find((tool) => tool.name === name);
+  const execFor = (sessionId) => ({ agent: { session: { id: sessionId } }, signal: new AbortController().signal });
+
+  await check('continue_trigger_create creates a turn_end trigger for the calling session only', async () => {
+    const res = await byName('continue_trigger_create').execute({ kind: 'turn_end', prompt: '总结一下' }, execFor('sess-tool-a'));
+    assert.equal(res.ok, true, JSON.stringify(res));
+    assert.equal(typeof res.trigger.id, 'string');
+    const list = await request(state, '/triggers');
+    assert.equal(list.payload.ok, true);
+    const task = list.payload.value.tasks.find((row) => row.id === res.trigger.id);
+    assert.ok(task !== undefined, 'trigger persisted');
+    assert.equal(task.sessionId, 'sess-tool-a', 'bound to the calling session');
+    assert.equal(task.createdBy, 'tool');
+    assert.equal(task.kind, 'turn_end');
+  });
+
+  await check('continue_trigger_create validates its timer arguments', async () => {
+    const tool = byName('continue_trigger_create');
+    assert.equal((await tool.execute({ kind: 'timer', prompt: 'x' }, execFor('sess-tool-a'))).code, 'invalid_time');
+    assert.equal((await tool.execute({ kind: 'timer', prompt: 'x', afterSeconds: 0 }, execFor('sess-tool-a'))).code, 'invalid_time');
+    assert.equal((await tool.execute({ kind: 'timer', prompt: 'x', afterSeconds: 10, at: '2030-01-01T00:00:00Z' }, execFor('sess-tool-a'))).code, 'invalid_time');
+    assert.equal((await tool.execute({ kind: 'timer', prompt: 'x', at: 'not-a-date' }, execFor('sess-tool-a'))).code, 'invalid_time');
+    assert.equal((await tool.execute({ kind: 'timer', prompt: 'x', at: '2000-01-01T00:00:00Z' }, execFor('sess-tool-a'))).code, 'invalid_time');
+    assert.equal((await tool.execute({ kind: 'timer', prompt: '   ', afterSeconds: 5 }, execFor('sess-tool-a'))).code, 'invalid_prompt');
+    assert.equal((await tool.execute({ kind: 'bogus', prompt: 'x' }, execFor('sess-tool-a'))).code, 'invalid_trigger');
+    const noAgent = await tool.execute({ kind: 'turn_end', prompt: 'x' }, {});
+    assert.equal(noAgent.code, 'no_session');
+  });
+
+  let timerId = '';
+  await check('continue_trigger_create accepts afterSeconds and reports a due time', async () => {
+    const res = await byName('continue_trigger_create').execute({ kind: 'timer', prompt: '到点提醒', label: '提醒', afterSeconds: 120 }, execFor('sess-tool-a'));
+    assert.equal(res.ok, true, JSON.stringify(res));
+    timerId = res.trigger.id;
+    assert.ok(res.trigger.dueAt > Date.now(), 'due time in the future');
+    assert.equal(typeof res.trigger.dueAtLocal, 'string');
+  });
+
+  await check('continue_trigger_list shows only the calling session triggers', async () => {
+    const mine = await byName('continue_trigger_list').execute({}, execFor('sess-tool-a'));
+    assert.equal(mine.ok, true);
+    assert.ok(mine.triggers.some((row) => row.id === timerId), 'timer listed');
+    assert.ok(mine.triggers.every((row) => row.kind === 'timer' || row.kind === 'turn_end'));
+    const other = await byName('continue_trigger_list').execute({}, execFor('sess-tool-other'));
+    assert.equal(other.ok, true);
+    assert.equal(other.triggers.length, 0, 'another session sees none of them');
+  });
+
+  await check('continue_trigger_cancel is fenced to the owning session', async () => {
+    const denied = await byName('continue_trigger_cancel').execute({ id: timerId }, execFor('sess-tool-other'));
+    assert.equal(denied.ok, false);
+    assert.equal(denied.code, 'trigger_not_found');
+    const allowed = await byName('continue_trigger_cancel').execute({ id: timerId }, execFor('sess-tool-a'));
+    assert.equal(allowed.ok, true, JSON.stringify(allowed));
+    assert.equal(allowed.cancelled.id, timerId);
+    const again = await byName('continue_trigger_cancel').execute({ id: timerId }, execFor('sess-tool-a'));
+    assert.equal(again.code, 'trigger_not_found');
+  });
+
+  await check('a completed turn/end delivers the stored prompt as a plugin-sourced followup', async () => {
+    const created = await byName('continue_trigger_create').execute({ kind: 'turn_end', prompt: '请总结本轮' }, execFor('sess-tool-b'));
+    assert.equal(created.ok, true, JSON.stringify(created));
+    const emit = state.listeners.get('session/event') ?? [];
+    // The turn-end listener is on the plugin context; the agent/created listener
+    // lives on the injected scope, so register the agent directly via the wake path.
+    const agent = makeAgent('sess-tool-b', 'idle');
+    const scope = pluginContext;
+    // Publish through the sessionController double: resolveAgent creates the agent
+    // and fires agent/created on the injected scope's listener list.
+    // Simpler: the trigger's wake path uses sessionController.resolveAgent, which
+    // fires agent/created on the scope listeners (recorded on the same map).
+    state.agents.push(agent);
+    for (const listener of state.listeners.get('agent/created') ?? []) await listener({ agent });
+    for (const listener of emit) listener({ id: 'sess-tool-b' }, { type: 'turn/end', data: { reason: { kind: 'completed' } } });
+    await settleDeep();
+    await settleDeep();
+    assert.equal(agent.followups.length, 1, 'one followup delivered to the bound session agent');
+    const message = agent.followups[0];
+    assert.equal(message.content[0].text, '请总结本轮');
+    assert.equal(message.source.kind, 'plugin:dsh-continue-guard', 'plugin attribution, never user');
+    // a second completed turn must not re-deliver the consumed trigger
+    for (const listener of emit) listener({ id: 'sess-tool-b' }, { type: 'turn/end', data: { reason: { kind: 'completed' } } });
+    await settleDeep();
+    assert.equal(agent.followups.length, 1, 'one-shot: the trigger fired exactly once');
+  });
+
+  await check('a failed, aborted or max-tokens turn/end does not fire a turn_end trigger', async () => {
+    const created = await byName('continue_trigger_create').execute({ kind: 'turn_end', prompt: '不该发' }, execFor('sess-tool-c'));
+    assert.equal(created.ok, true);
+    const agent = makeAgent('sess-tool-c', 'idle');
+    state.agents.push(agent);
+    for (const listener of state.listeners.get('agent/created') ?? []) await listener({ agent });
+    const emit = state.listeners.get('session/event') ?? [];
+    for (const reason of [{ kind: 'aborted', reason: { kind: 'user' } }, { kind: 'error', error: { message: 'boom', code: 'SERVER' } }, { kind: 'max-tokens' }]) {
+      for (const listener of emit) listener({ id: 'sess-tool-c' }, { type: 'turn/end', data: { reason } });
+    }
+    await settleDeep();
+    assert.equal(agent.followups.length, 0, 'none of these ends is a completed reply');
+    const list = await byName('continue_trigger_list').execute({}, execFor('sess-tool-c'));
+    assert.equal(list.triggers.length, 1, 'the trigger is still armed');
+  });
+
+  await check('trigger routes list, create from the panel, and cancel', async () => {
+    const created = await request(state, '/triggersCreate', { method: 'POST', body: { sessionId: 'sess-panel', kind: 'timer', prompt: '面板添加', afterSeconds: 300 } });
+    assert.equal(created.statusCode, 200);
+    assert.equal(created.payload.ok, true, JSON.stringify(created.payload));
+    const id = created.payload.value.id;
+    const listed = await request(state, '/triggers');
+    assert.ok(listed.payload.value.tasks.some((row) => row.id === id && row.createdBy === 'panel'));
+    const cancelled = await request(state, '/triggersCancel', { method: 'POST', body: { id } });
+    assert.equal(cancelled.payload.ok, true, JSON.stringify(cancelled.payload));
+    const gone = await request(state, '/triggers');
+    assert.ok(!gone.payload.value.tasks.some((row) => row.id === id));
+  });
+
+  await check('trigger route validation rejects bad input', async () => {
+    const bad = async (body) => (await request(state, '/triggersCreate', { method: 'POST', body })).payload;
+    assert.equal((await bad({})).code, 'invalid_session');
+    assert.equal((await bad({ sessionId: 's', kind: 'nope', prompt: 'x' })).code, 'invalid_trigger');
+    assert.equal((await bad({ sessionId: 's', kind: 'turn_end', prompt: ' ' })).code, 'invalid_prompt');
+    assert.equal((await bad({ sessionId: 's', kind: 'timer', prompt: 'x' })).code, 'invalid_time');
+    assert.equal((await bad({ sessionId: 's', kind: 'timer', prompt: 'x', dueAt: Date.now() - 1000 })).code, 'invalid_time');
+    assert.equal((await request(state, '/triggersCancel', { method: 'POST', body: {} })).payload.code, 'invalid_id');
+    assert.equal((await request(state, '/triggersCancel', { method: 'POST', body: { id: 'missing' } })).payload.code, 'trigger_not_found');
+  });
+
+  await check('trigger routes exist without a loop driver or tool registry', async () => {
+    const { pluginContext, state } = makeHarnessWithoutAgents();
+    apply(pluginContext, {});
+    const listed = await request(state, '/triggers');
+    assert.equal(listed.statusCode, 200);
+    assert.equal(listed.payload.ok, true);
+    assert.ok(Array.isArray(listed.payload.value.tasks));
+  });
+
+  await check('triggers persist in storages/dsh-continue-guard/triggers.json', async () => {
+    assert.ok(existsSync(triggerFile), 'trigger file created beside the autocommit store');
+    const doc = JSON.parse(readFileSync(triggerFile, 'utf8'));
+    assert.equal(doc.version, 1);
+    assert.ok(Array.isArray(doc.tasks));
+  });
+}
+
+// ── full restart routes ─────────────────────────────────────────────────────
+
+{
+  const { pluginContext, state } = makeHarnessWithoutAgents();
+  // Desktop restart now lives in the native 应用 menu; the dock pill is opt-in.
+  apply(pluginContext, {});
+  await check('restartStatus answers ok and restartApp refuses without confirm:true', async () => {
+    const status = await request(state, '/restartStatus');
+    assert.equal(status.statusCode, 200);
+    assert.equal(status.payload.ok, true);
+    assert.equal(status.payload.value.enabled, false, 'dock pill is off by default now that the native menu owns restart');
+    assert.equal(status.payload.value.status, 'idle');
+    const bare = await request(state, '/restartApp', { method: 'POST', body: {} });
+    assert.equal(bare.payload.ok, false);
+    assert.equal(bare.payload.code, 'confirm_required');
+    // with confirm:true it schedules (we do not want the test process to exit, so
+    // override the timer queue? Instead verify only confirm gate + status shape).
+  });
+  await check('restartEnabled: true re-enables the dock pill via restartStatus', async () => {
+    const { pluginContext, state } = makeHarnessWithoutAgents();
+    apply(pluginContext, { restartEnabled: true });
+    const status = await request(state, '/restartStatus');
+    assert.equal(status.payload.value.enabled, true);
   });
 }
 

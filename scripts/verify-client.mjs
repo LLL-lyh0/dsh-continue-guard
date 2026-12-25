@@ -729,13 +729,21 @@ await check('a session with no workspace still hands off through the shell defau
 
 const HOLD = {
   at: 1_700_000_000_000,
-  expiresAt: 1_700_000_010_000,
-  secondsLeft: 8,
+  // Keep the deadline in the future so the tick effect never auto-commits in
+  // these button tests. `seen: true` stops the auto-ack request, keeping the
+  // request log focused on the button being asserted.
+  expiresAt: Date.now() + 60_000,
+  secondsLeft: 60,
+  seen: true,
   files: 7,
   lines: 320,
   added: 300,
   deleted: 20,
   forced: false,
+  areas: [
+    { area: 'Assets', added: 200, deleted: 10, files: 3 },
+    { area: 'Scripts', added: 100, deleted: 10, files: 4 },
+  ],
 };
 
 /** Route the fetch stub by URL: /state for the pill, /repos for the notice. */
@@ -768,6 +776,30 @@ await check('a pending commit shows a notice with its numbers', async () => {
   assert.ok(rendered.text.includes('+300/-20'), `line counts missing: ${rendered.text}`);
 });
 
+await check('the notice shows a live auto-commit countdown', async () => {
+  const { rendered } = await render(IDLE, { fetchImpl: dockFetch({ hold: HOLD }) });
+  assert.ok(/秒后自动提交/.test(rendered.text), `countdown copy missing: ${rendered.text}`);
+});
+
+await check('the notice shows the changed-area summary', async () => {
+  const { rendered } = await render(IDLE, { fetchImpl: dockFetch({ hold: HOLD }) });
+  assert.ok(rendered.text.includes('Assets'), `area name missing: ${rendered.text}`);
+  assert.ok(rendered.text.includes('Scripts'), `second area missing: ${rendered.text}`);
+});
+
+await check('a freshly seen hold is acknowledged to restart the window', async () => {
+  const seenRequests = [];
+  const freshHold = { ...HOLD, seen: false };
+  await render(IDLE, { fetchImpl: dockFetch({
+    hold: freshHold,
+    onHold: (body) => { if (body.action === 'seen') seenRequests.push(body); },
+  }) });
+  await settle();
+  assert.equal(seenRequests.length, 1, 'exactly one seen ack');
+  assert.equal(seenRequests[0].action, 'seen', 'the ack verb');
+  assert.equal(seenRequests[0].repoRoot, 'E:\\First', 'acked for the right repo');
+});
+
 await check('no pending commit means no notice', async () => {
   const { rendered } = await render(IDLE, { fetchImpl: dockFetch({ hold: null }) });
   assert.equal(rendered.notice, null, 'the card must not linger after the commit');
@@ -791,6 +823,38 @@ await check('the notice also offers to commit now', async () => {
   assert.equal(seen[0].action, 'commit', 'the immediate verb');
 });
 
+await check('a poll cannot resurrect a hold that was already answered', async () => {
+  // Regression: inside the 10s window the 4s poll used to re-show a card we had
+  // just dismissed (postpone/commit), making the popup flicker back repeatedly.
+  const loaded = await render(IDLE, { fetchImpl: dockFetch({ hold: HOLD }) });
+  await loaded.react.runEffects(loaded.instance); // answer it
+  const postpone = inspect(loaded.instance.tree).noticePostpone;
+  await postpone.props.onClick();
+  await settle();
+  loaded.react.rerender(loaded.instance);
+  // Simulate several more polls that STILL report the same hold (host lag).
+  for (let i = 0; i < 3; i += 1) {
+    loaded.react.runEffects(loaded.instance);
+    await settle();
+    loaded.react.rerender(loaded.instance);
+    assert.equal(inspect(loaded.instance.tree).notice, null, `notice resurrected on poll ${i + 1}`);
+  }
+});
+
+await check('a closed countdown auto-commits without waiting for a poll', async () => {
+  const seen = [];
+  const expiredHold = { ...HOLD, expiresAt: Date.now() - 1000 };
+  const loaded = await render(IDLE, { fetchImpl: dockFetch({
+    hold: expiredHold, onHold: (body) => seen.push(body),
+  }) });
+  // The effect ticks ~4 Hz; give it a couple of beats to notice the deadline.
+  await new Promise((resolve) => setTimeout(resolve, 700));
+  await settle();
+  loaded.react.rerender(loaded.instance);
+  assert.ok(seen.some((row) => row.action === 'commit'), 'auto-commit fired at the deadline');
+  assert.equal(inspect(loaded.instance.tree).notice, null, 'the card is gone after auto-commit');
+});
+
 await check('a failing status does not break the pill', async () => {
   // The notice is best effort. A host that is restarting must not take the
   // continue button down with it.
@@ -802,6 +866,235 @@ await check('a failing status does not break the pill', async () => {
   });
   assert.equal(rendered.notice, null, 'no card');
   assert.ok(rendered.button !== undefined, 'the pill must still be there');
+});
+
+// ── session-bound auto triggers: dock pill + management panel ────────────────
+
+/** Collect every element of the rendered tree (including nested function-component trees). */
+function collectAll(node, out = []) {
+  if (node === null || node === undefined || node === false) return out;
+  if (Array.isArray(node)) { node.forEach((child) => collectAll(child, out)); return out; }
+  if (typeof node !== 'object') return out;
+  if (typeof node.type === 'function') { collectAll(node.type({ ...node.props, children: node.children }), out); return out; }
+  out.push(node);
+  (node.children ?? []).forEach((child) => collectAll(child, out));
+  return out;
+}
+const byAttr = (tree, name, value) => collectAll(tree).filter((node) => node.props?.[name] !== undefined && (value === undefined || node.props[name] === value));
+const textDeep = (node) => {
+  if (node === null || node === undefined || node === false) return '';
+  if (typeof node === 'string' || typeof node === 'number') return String(node);
+  if (Array.isArray(node)) return node.map(textDeep).join('');
+  if (typeof node.type === 'function') return textDeep(node.type({ ...node.props, children: node.children }));
+  return textDeep(node.children);
+};
+
+/** Mount the trigger stack (the second composer.dock registration). */
+async function renderTriggers({ tasks = [], history = [], fetchImpl } = {}) {
+  const requests = [];
+  const loaded = load({ hostValue: IDLE, fetchImpl: async (url, init) => {
+    requests.push({ url: String(url), init });
+    if (fetchImpl !== undefined) return fetchImpl(String(url), init);
+    if (String(url).endsWith('/triggers')) return { ok: true, status: 200, json: async () => ({ ok: true, value: { tasks, history, now: Date.now() } }) };
+    return { ok: true, status: 200, json: async () => ({ ok: true, value: IDLE }) };
+  } });
+  const registrations = [];
+  const ctx = makeCtx({ sessions: makeSessions().sessions, workspace: makeWorkspace().workspace, registrations });
+  loaded.moduleExports.apply(ctx);
+  const reg = registrations.find((r) => r.kind === 'register' && r.options.id === 'dsh-continue-guard-triggers');
+  assert.ok(reg !== undefined, 'the trigger pill is not registered on conversation.composer.dock');
+  const instance = loaded.react.mount(reg.Component, { sessionId: 's1' });
+  for (let pass = 0; pass < 3; pass += 1) {
+    loaded.react.runEffects(instance);
+    await settle();
+    loaded.react.rerender(instance);
+  }
+  return { ...loaded, instance, reg, requests, registrations };
+}
+
+await check('the trigger pill registers on the composer dock beside the resume pill', async () => {
+  const { reg, registrations } = await renderTriggers();
+  assert.equal(reg.options.name, 'conversation.composer.dock');
+  assert.ok(reg.options.order > 10 && reg.options.order !== 12, 'after the resume pill, not colliding');
+  assert.ok(registrations.some((r) => r.kind === 'register' && r.options.id === 'dsh-continue-guard'), 'the main pill still registers');
+});
+
+await check('the trigger pill shows the count of pending triggers for this session', async () => {
+  const tasks = [
+    { id: 't1', sessionId: 's1', kind: 'timer', prompt: 'a', dueAt: Date.now() + 60000, createdAt: 1 },
+    { id: 't2', sessionId: 's1', kind: 'turn_end', prompt: 'b', createdAt: 2 },
+    { id: 't3', sessionId: 's2', kind: 'timer', prompt: 'c', dueAt: Date.now() + 60000, createdAt: 3 },
+  ];
+  const { instance } = await renderTriggers({ tasks });
+  const tree = instance.tree;
+  const text = textDeep(tree);
+  assert.match(text, /自动触发\s*2/, `expected count 2 for this session, got "${text}"`);
+  assert.ok(byAttr(tree, 'data-dsh-continue-guard-action', 'triggers').length === 1, 'one trigger pill button');
+});
+
+await check('opening the trigger panel lists this session tasks and can cancel one', async () => {
+  const posts = [];
+  const tasks = [
+    { id: 't1', sessionId: 's1', kind: 'timer', prompt: '检查构建', label: 'build', dueAt: Date.now() + 3600000, createdAt: 1 },
+    { id: 't9', sessionId: 's2', kind: 'timer', prompt: '别的会话', dueAt: Date.now() + 3600000, createdAt: 1 },
+  ];
+  const loaded = await renderTriggers({ tasks, fetchImpl: async (url, init) => {
+    if (init?.method === 'POST') { posts.push({ url: String(url), body: JSON.parse(init.body) }); return { ok: true, status: 200, json: async () => ({ ok: true, value: { id: 't1' } }) }; }
+    return { ok: true, status: 200, json: async () => ({ ok: true, value: { tasks, history: [], now: Date.now() } }) };
+  } });
+  byAttr(loaded.instance.tree, 'data-dsh-continue-guard-action', 'triggers')[0].props.onClick();
+  loaded.react.rerender(loaded.instance);
+  const tree = loaded.instance.tree;
+  const panel = byAttr(tree, 'data-dsh-continue-guard-trigger-panel');
+  assert.equal(panel.length, 1, 'panel opened');
+  const text = textDeep(panel[0]);
+  assert.ok(text.includes('检查构建') || text.includes('build'), 'bound task listed: ' + text.slice(0, 200));
+  assert.ok(!text.includes('别的会话'), 'another session\'s task is not listed');
+  const cancel = byAttr(panel[0], 'data-dsh-continue-guard-trigger-cancel', 't1');
+  assert.equal(cancel.length, 1, 'cancel button for the task');
+  await cancel[0].props.onClick();
+  await settle();
+  assert.equal(posts.length, 1, 'cancel POSTed');
+  assert.equal(posts[0].url, 'api/dsh-continue-guard/triggersCancel');
+  assert.equal(posts[0].body.id, 't1');
+  assert.equal(posts[0].body.sessionId, 's1');
+});
+
+await check('the panel form adds a timer trigger with the chosen kind, wait and prompt', async () => {
+  const posts = [];
+  const loaded = await renderTriggers({ tasks: [], fetchImpl: async (url, init) => {
+    if (init?.method === 'POST') { posts.push({ url: String(url), body: JSON.parse(init.body) }); return { ok: true, status: 200, json: async () => ({ ok: true, value: { id: 'new-1' } }) }; }
+    return { ok: true, status: 200, json: async () => ({ ok: true, value: { tasks: [], history: [], now: Date.now() } }) };
+  } });
+  byAttr(loaded.instance.tree, 'data-dsh-continue-guard-action', 'triggers')[0].props.onClick();
+  loaded.react.rerender(loaded.instance);
+  let tree = loaded.instance.tree;
+  const find = (pred) => collectAll(tree).find(pred);
+  const promptBox = () => byAttr(tree, 'aria-label', '触发提示词')[0];
+  const afterBox = () => byAttr(tree, 'aria-label', '多久之后')[0];
+  assert.ok(promptBox() !== undefined, 'prompt input rendered');
+  promptBox().props.onChange({ target: { value: '到点检查任务' } });
+  loaded.react.rerender(loaded.instance); tree = loaded.instance.tree;
+  afterBox().props.onChange({ target: { value: '2' } });
+  loaded.react.rerender(loaded.instance); tree = loaded.instance.tree;
+  const unit = byAttr(tree, 'aria-label', '时间单位')[0];
+  unit.props.onChange({ target: { value: 'hours' } });
+  loaded.react.rerender(loaded.instance); tree = loaded.instance.tree;
+  byAttr(tree, 'data-dsh-continue-guard-trigger-add')[0].props.onClick();
+  await settle();
+  assert.equal(posts.length, 1, 'create POSTed once');
+  assert.equal(posts[0].url, 'api/dsh-continue-guard/triggersCreate');
+  assert.equal(posts[0].body.sessionId, 's1');
+  assert.equal(posts[0].body.kind, 'timer');
+  assert.equal(posts[0].body.prompt, '到点检查任务');
+  assert.equal(posts[0].body.afterSeconds, 7200, '2 hours in seconds');
+  void find;
+});
+
+await check('the panel form can add a turn_end trigger without a wait time', async () => {
+  const posts = [];
+  const loaded = await renderTriggers({ tasks: [], fetchImpl: async (url, init) => {
+    if (init?.method === 'POST') { posts.push({ url: String(url), body: JSON.parse(init.body) }); return { ok: true, status: 200, json: async () => ({ ok: true, value: { id: 'new-2' } }) }; }
+    return { ok: true, status: 200, json: async () => ({ ok: true, value: { tasks: [], history: [], now: Date.now() } }) };
+  } });
+  byAttr(loaded.instance.tree, 'data-dsh-continue-guard-action', 'triggers')[0].props.onClick();
+  loaded.react.rerender(loaded.instance);
+  let tree = loaded.instance.tree;
+  // click the "when the reply finishes" kind button
+  const turnBtn = collectAll(tree).find((node) => node.type === 'button' && node.props?.['aria-pressed'] !== undefined && textDeep(node).includes('本轮回复结束后'));
+  assert.ok(turnBtn !== undefined, 'turn_end kind button rendered');
+  turnBtn.props.onClick();
+  loaded.react.rerender(loaded.instance); tree = loaded.instance.tree;
+  assert.equal(byAttr(tree, 'aria-label', '多久之后').length, 0, 'wait time hidden for turn_end');
+  byAttr(tree, 'aria-label', '触发提示词')[0].props.onChange({ target: { value: '总结这一轮' } });
+  loaded.react.rerender(loaded.instance); tree = loaded.instance.tree;
+  byAttr(tree, 'data-dsh-continue-guard-trigger-add')[0].props.onClick();
+  await settle();
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0].body.kind, 'turn_end');
+  assert.equal(posts[0].body.prompt, '总结这一轮');
+  assert.equal('afterSeconds' in posts[0].body, false, 'no wait time sent for turn_end');
+});
+
+await check('the panel refuses to submit an empty prompt or a non-positive wait', async () => {
+  const posts = [];
+  const loaded = await renderTriggers({ tasks: [], fetchImpl: async (url, init) => {
+    if (init?.method === 'POST') { posts.push({ url: String(url), init }); return { ok: true, status: 200, json: async () => ({ ok: true, value: {} }) }; }
+    return { ok: true, status: 200, json: async () => ({ ok: true, value: { tasks: [], history: [], now: Date.now() } }) };
+  } });
+  byAttr(loaded.instance.tree, 'data-dsh-continue-guard-action', 'triggers')[0].props.onClick();
+  loaded.react.rerender(loaded.instance);
+  byAttr(loaded.instance.tree, 'data-dsh-continue-guard-trigger-add')[0].props.onClick();
+  await settle();
+  loaded.react.rerender(loaded.instance);
+  assert.equal(posts.length, 0, 'empty prompt never posts');
+  assert.match(textDeep(loaded.instance.tree), /请填写触发提示词/);
+});
+
+// ── full restart pill in the composer dock ───────────────────────────────────
+
+/** Mount the restart control (registered with id dsh-continue-guard-restart). */
+async function renderRestart({ restartEnabled = true, fetchImpl } = {}) {
+  const requests = [];
+  const loaded = load({ hostValue: IDLE, fetchImpl: fetchImpl ?? (async (url, init) => {
+    requests.push({ url: String(url), init });
+    if (String(url).endsWith('/restartStatus')) {
+      return { ok: true, status: 200, json: async () => ({ ok: true, value: { status: 'idle', enabled: restartEnabled, now: Date.now() } }) };
+    }
+    if (String(url).endsWith('/restartApp')) {
+      return { ok: true, status: 200, json: async () => ({ ok: true, value: { scheduled: true, mode: 'desktop' } }) };
+    }
+    return { ok: true, status: 200, json: async () => ({ ok: true, value: IDLE }) };
+  }) });
+  const registrations = [];
+  const ctx = makeCtx({ sessions: makeSessions().sessions, workspace: makeWorkspace().workspace, registrations });
+  loaded.moduleExports.apply(ctx);
+  const reg = registrations.find((r) => r.kind === 'register' && r.options.id === 'dsh-continue-guard-restart');
+  assert.ok(reg !== undefined, 'the restart pill is registered on conversation.composer.dock');
+  const instance = loaded.react.mount(reg.Component, { sessionId: 's1' });
+  for (let pass = 0; pass < 3; pass += 1) {
+    loaded.react.runEffects(instance);
+    await settle();
+    loaded.react.rerender(instance);
+  }
+  return { ...loaded, instance, reg };
+}
+
+await check('the restart pill registers on the composer dock with its own order', async () => {
+  const { reg } = await renderRestart();
+  assert.equal(reg.options.name, 'conversation.composer.dock');
+  assert.ok(typeof reg.options.order === 'number' && reg.options.order > 12, 'renders after continue and auto-trigger');
+});
+
+await check('the restart pill renders once restartEnabled comes back true', async () => {
+  const { instance } = await renderRestart({ restartEnabled: true });
+  const btn = byAttr(instance.tree, 'data-dsh-continue-guard-action', 'restart');
+  assert.equal(btn.length, 1, 'restart button present');
+  assert.ok(textDeep(instance.tree).includes('重启'), 'label says 重启');
+});
+
+await check('the restart pill stays hidden when restartEnabled is false', async () => {
+  const { instance } = await renderRestart({ restartEnabled: false });
+  assert.equal(byAttr(instance.tree, 'data-dsh-continue-guard-action', 'restart').length, 0, 'no restart button');
+});
+
+await check('clicking restart only opens confirmation first; confirm POSTs restartApp with confirm:true', async () => {
+  const posts = [];
+  const loaded = await renderRestart({ restartEnabled: true, fetchImpl: async (url, init) => {
+    if (init?.method === 'POST') { posts.push({ url: String(url), body: JSON.parse(init.body) }); return { ok: true, status: 200, json: async () => ({ ok: true, value: { scheduled: true } }) }; }
+    return { ok: true, status: 200, json: async () => ({ ok: true, value: { status: 'idle', enabled: true, now: Date.now() } }) };
+  } });
+  byAttr(loaded.instance.tree, 'data-dsh-continue-guard-action', 'restart')[0].props.onClick();
+  loaded.react.rerender(loaded.instance);
+  assert.equal(posts.length, 0, 'opening the dialog does not restart');
+  assert.equal(byAttr(loaded.instance.tree, 'data-dsh-continue-guard-restart-confirm').length, 1, 'confirmation card shown');
+  byAttr(loaded.instance.tree, 'data-dsh-continue-guard-restart-ok')[0].props.onClick();
+  await settle();
+  assert.equal(posts.length, 1, 'one restart request sent');
+  assert.equal(posts[0].url, 'api/dsh-continue-guard/restartApp');
+  assert.equal(posts[0].body.confirm, true, 'confirm:true sent');
+  loaded.react.rerender(loaded.instance);
+  assert.equal(byAttr(loaded.instance.tree, 'data-dsh-continue-guard-restart-confirm').length, 0, 'confirmation closed once scheduled');
 });
 
 console.log(`\n${failures.length === 0 ? 'All' : `${failures.length} FAILED,`} ${passed} client checks ${failures.length === 0 ? 'passed' : ''}.\n`);

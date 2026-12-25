@@ -57,3 +57,5 @@
         startupResumeWithinMs: 86400000
         # 一次启动最多接上几个会话（按最后活动时间从新到旧）。
         startupResumeLimit: 3
+        # 输入栏下方「重启」按钮（可选；桌面端改用左上角「应用」菜单里的「重启」）。
+        restartEnabled: false

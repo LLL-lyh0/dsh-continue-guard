@@ -17,9 +17,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { DAEMON_LOCK_NAME, PLUGIN_LOCK_NAME, acquireRepoLock, isProcessAlive, lockState, readLock, releaseRepoLock } from '../lib/autocommit/lock.js';
-import { parseNumstat, parseStatusEntries } from '../lib/autocommit/git.js';
+import { commitAll, errorSummary, parseNumstat, parseStatusEntries } from '../lib/autocommit/git.js';
 import { measureChanges, settleState, newestChangeMtime, summarizeByArea } from '../lib/autocommit/measure.js';
-import { DEFAULT_INTERVAL, nextIntervalMinutes, updateEma } from '../lib/autocommit/interval.js';
+import { DEFAULT_INTERVAL, RETRY_BACKOFF, nextIntervalMinutes, retryBackoffMs, updateEma } from '../lib/autocommit/interval.js';
 import { DEFAULT_RULES, REASONS, decideCommit, nextDueAt } from '../lib/autocommit/decide.js';
 import { MARKER, MESSAGE_MAX, applyRefinement, composeMessage, draftMessage, isOurCommit, normalizeSubject, parseModelReply } from '../lib/autocommit/message.js';
 import { emptyStore, loadStore, normalizeStore, saveStore } from '../lib/autocommit/store.js';
@@ -214,6 +214,67 @@ await check('status -z survives a rename without swallowing the next entry', () 
   equal(entries[1].path, 'other.txt', 'following entry survives');
 });
 
+await check('errorSummary skips warnings and reports the real git error', () => {
+  // The exact shape that hid the WordWorld failure (2026-12-17): autocrlf's LF
+  // warning is printed FIRST, the Permission denied line comes after it.
+  const stderr = [
+    "warning: in the working copy of 'android/build.sh', LF will be replaced by CRLF the next time Git touches it",
+    'error: open(".dsh/tmp/chrome-prof-9333/Default/Network/Cookies"): Permission denied',
+    'error: unable to index file \'.dsh/tmp/chrome-prof-9333/Default/Network/Cookies\'',
+    'fatal: adding files failed',
+  ].join('\n');
+  const summary = errorSummary(stderr);
+  assert(!/LF will be replaced/.test(summary), `a warning must never be the failure text: ${summary}`);
+  assert(/Permission denied/.test(summary), `the real error should be surfaced: ${summary}`);
+  // `On branch master` is commit plumbing, not the reason a commit was refused.
+  equal(errorSummary('On branch master\nnothing to commit, working tree clean'), 'nothing to commit, working tree clean', 'commit plumbing skipped');
+  equal(errorSummary(''), '', 'empty input');
+});
+
+await check('commitAll surfaces the real git error, not a prefix warning', async () => {
+  // End-to-end with real git: autocrlf makes `git add` print the LF warning
+  // first; an unreadable untracked file then makes the add fail. The returned
+  // error must name the real failure (this is what the panel shows and what
+  // the retry state is keyed on). Skipped only where the OS gives us no way to
+  // make a file unreadable to the current user.
+  const repo = makeRepo();
+  gitIn(repo, ['config', 'core.autocrlf', 'true']);
+  // Rewrite an existing tracked file with LF endings: this triggers the warning.
+  writeFileSync(join(repo, 'seed.txt'), 'seed\nchanged line with LF\n', 'utf8');
+  const unreadable = join(repo, 'locked.bin');
+  writeFileSync(unreadable, 'not readable by git', 'utf8');
+  let locked = false;
+  if (process.platform === 'win32') {
+    execFileSync('icacls', [unreadable, '/deny', '*S-1-1-0:(R)'], { windowsHide: true, stdio: 'ignore' });
+    locked = true;
+  } else {
+    try {
+      const { chmodSync } = await import('node:fs');
+      chmodSync(unreadable, 0o000);
+      locked = typeof process.getuid === 'function' ? process.getuid() !== 0 : true;
+    } catch { locked = false; }
+  }
+  if (!locked) {
+    rmSync(unreadable, { force: true });
+    return;
+  }
+  try {
+    const result = await commitAll(repo, 'feat: should fail\n');
+    equal(result.ok, false, `commitAll must fail (${JSON.stringify(result)})`);
+    assert(!/LF will be replaced/.test(result.error), `warning must not be the error: ${result.error}`);
+    assert(/Permission denied|permission/i.test(result.error) || /EACCES|EPERM/.test(result.error), `real error expected: ${result.error}`);
+    equal(gitIn(repo, ['rev-list', '--count', 'HEAD']).trim(), '1', 'no commit may be created on failure');
+  } finally {
+    if (process.platform === 'win32') {
+      execFileSync('icacls', [unreadable, '/remove:d', '*S-1-1-0'], { windowsHide: true, stdio: 'ignore' });
+    } else {
+      const { chmodSync } = await import('node:fs');
+      chmodSync(unreadable, 0o644);
+    }
+    rmSync(unreadable, { force: true });
+  }
+});
+
 // ── measurement ─────────────────────────────────────────────────────────────
 
 console.log('\n== measurement ==');
@@ -277,6 +338,15 @@ await check('the curve is monotonic between the two thresholds', () => {
 await check('a degenerate threshold range does not produce NaN', () => {
   const value = nextIntervalMinutes(100, { littleLines: 100, busyLines: 100 });
   assert(Number.isFinite(value), `expected a finite interval, got ${value}`);
+});
+
+await check('failure backoff starts at three minutes, doubles and is capped', () => {
+  equal(RETRY_BACKOFF.baseMs, 3 * 60_000, 'base');
+  equal(retryBackoffMs(1), 3 * 60_000, 'first retry');
+  equal(retryBackoffMs(2), 6 * 60_000, 'second retry doubles');
+  equal(retryBackoffMs(3), 12 * 60_000, 'third retry doubles again');
+  equal(retryBackoffMs(100), RETRY_BACKOFF.maxMs, 'capped at one hour');
+  equal(retryBackoffMs(1e9), RETRY_BACKOFF.maxMs, 'a corrupted streak cannot overflow');
 });
 
 await check('the EMA primes on the first sample instead of damping toward zero', () => {
@@ -427,6 +497,29 @@ await check('the timer is reported as waiting, not as a fault', () => {
     dueAt: 9_000, now: 1_000,
   });
   equal(verdict.reason, 'waiting', 'reason');
+});
+
+await check('a failed attempt waits out its backoff even when the tree is already due', () => {
+  // dueAt is in the past (work deserves a snapshot) but the previous attempt
+  // failed and its retry clock has not run out: this must be a quiet wait, not
+  // another announcement that fails again.
+  const waiting = decideCommit({
+    rules: rulesOf(), measurement: measurementOf(500), settle: SETTLED, lock: OWNED,
+    dueAt: 1_000, now: 2_000, retryAt: 182_000,
+  });
+  equal(waiting.commit, false, 'must not retry inside the backoff');
+  equal(waiting.reason, 'retrying', 'reason');
+  assert(typeof waiting.detail === 'string' && waiting.detail.includes('分钟'), `detail should say when: ${waiting.detail}`);
+  const ready = decideCommit({
+    rules: rulesOf(), measurement: measurementOf(500), settle: SETTLED, lock: OWNED,
+    dueAt: 1_000, now: 182_000, retryAt: 182_000,
+  });
+  equal(ready.commit, true, 'allowed once the backoff has elapsed');
+  const manual = decideCommit({
+    rules: rulesOf(), measurement: measurementOf(500), settle: SETTLED, lock: OWNED,
+    dueAt: 1_000, now: 2_000, retryAt: 182_000, manual: true,
+  });
+  equal(manual.commit, true, 'a manual click waives the retry backoff');
 });
 
 await check('a manual click ignores the timer but keeps the conflicts gate', () => {
@@ -783,6 +876,67 @@ await check('the pending clock starts on first sight and clears after a commit',
   equal(after.repos[0].pendingSince, 0, 'a committed batch is no longer pending');
 });
 
+await check('a failed commit backs off instead of re-announcing every beat', async () => {
+  const repo = makeRepo();
+  writeLines(repo, 'a.cs', 500, 600);
+  const home = makeHome();
+  storeWith(home, [{ repoRoot: repo }], { rules: { noticeSeconds: 10 } });
+  let clock = Date.now();
+  const engine = engineFor(home, { now: () => clock });
+  const first = await engine.tick();
+  equal(first.results[0].action, 'held', 'the first pass announces once');
+
+  // Another git process holding the index lock makes both add and commit fail
+  // for as long as it exists — a deterministic, real-git failure.
+  const indexLock = join(repo, '.git', 'index.lock');
+  writeFileSync(indexLock, '', 'utf8');
+  clock += 11_000; // the notice window elapsed
+  const failed = await engine.tick();
+  equal(failed.results[0].action, 'failed', `expected failure (${JSON.stringify(failed.results[0])})`);
+  const afterFail = loadStore({ DSH_HOME: home });
+  equal(afterFail.repos[0].hold, null, 'a failed attempt drops the hold');
+  equal(afterFail.repos[0].failStreak, 1, 'the failure is recorded');
+  equal(afterFail.repos[0].retryAt, clock + RETRY_BACKOFF.baseMs, 'retry is three minutes out');
+  assert(afterFail.history.length === 0, 'a failed attempt must never enter history');
+  rmSync(indexLock, { force: true });
+
+  // The next normal beat is inside the backoff: quiet, no hold, no attempt.
+  clock += 30_000;
+  const quiet = await engine.tick();
+  equal(quiet.results[0].action, 'skip', `must not retry inside backoff (${JSON.stringify(quiet.results[0])})`);
+  equal(quiet.results[0].reason, 'retrying', 'reason');
+  const quietStore = loadStore({ DSH_HOME: home });
+  equal(quietStore.repos[0].hold, null, 'no notice is armed during backoff');
+  assert(quietStore.repos[0].lastResult.detail.includes('分钟'), 'the panel says when the retry happens');
+  equal(gitIn(repo, ['rev-list', '--count', 'HEAD']).trim(), '1', 'still one commit');
+
+  // A host restart inside the backoff must not lose the retry clock.
+  const restarted = engineFor(home, { now: () => clock });
+  const afterRestart = await restarted.tick();
+  equal(afterRestart.results[0].reason, 'retrying', 'backoff survives a restart');
+
+  // Still failing after the wait: the next wait doubles.
+  writeFileSync(indexLock, '', 'utf8');
+  clock = afterFail.repos[0].retryAt;
+  const failedAgain = await restarted.tick();
+  equal(failedAgain.results[0].action, 'failed', `second failure (${JSON.stringify(failedAgain.results[0])})`);
+  const afterSecond = loadStore({ DSH_HOME: home });
+  equal(afterSecond.repos[0].failStreak, 2, 'streak grows');
+  equal(afterSecond.repos[0].retryAt, clock + 2 * RETRY_BACKOFF.baseMs, 'second retry waits six minutes');
+  rmSync(indexLock, { force: true });
+
+  // Once git works again the retry lands the snapshot directly (no second popup)
+  // and the failure state is cleared.
+  clock = afterSecond.repos[0].retryAt;
+  const recovered = await restarted.tick();
+  equal(recovered.results[0].action, 'committed', `retry should commit (${JSON.stringify(recovered.results[0])})`);
+  const end = loadStore({ DSH_HOME: home });
+  equal(end.repos[0].failStreak, 0, 'success clears the streak');
+  equal(end.repos[0].retryAt, 0, 'success clears the retry clock');
+  equal(end.repos[0].hold, null, 'no hold is left behind');
+  equal(end.history.length, 1, 'exactly one commit is in history');
+});
+
 // ── the notice window ───────────────────────────────────────────────────────
 //
 // A decided commit is announced first so the user can postpone it. These tests
@@ -840,6 +994,43 @@ await check('postponing cancels this commit and restarts its clock', async () =>
   const after = await engine.tick();
   equal(after.results[0].action, 'skip', `after postpone (${JSON.stringify(after.results[0]?.reason)})`);
   equal(gitIn(repo, ['rev-parse', 'HEAD']).trim(), before, 'a postponed commit must not be written');
+});
+
+await check('a seen notice restarts the window exactly once', async () => {
+  const repo = makeRepo();
+  writeLines(repo, 'a.cs', 500, 600);
+  const home = makeHome();
+  storeWith(home, [{ repoRoot: repo }], { rules: { noticeSeconds: 10 } });
+  let clock = Date.now();
+  const engine = engineFor(home, { now: () => clock });
+  await engine.tick();
+  // The popup appeared 4s into the original window: restart from that moment.
+  clock += 4_000;
+  const ack = await engine.holdAction(repo, 'seen');
+  equal(ack.ok, true, JSON.stringify(ack));
+  equal(ack.value.hold.seen, true, 'the hold is marked acknowledged');
+  const restarted = ack.value.hold.expiresAt;
+  // A second ack (re-render / second tab) must NOT push the deadline again —
+  // otherwise the card could keep the commit pending forever.
+  clock += 3_000;
+  const again = await engine.holdAction(repo, 'seen');
+  equal(again.value.hold.expiresAt, restarted, 'a repeated seen must not extend the deadline');
+  // The commit lands 10s after the popup was seen, not 10s after the decision.
+  clock += 10_000;
+  const later = await engine.tick();
+  equal(later.results[0].action, 'committed', `commit after seen window (${JSON.stringify(later.results[0])})`);
+});
+
+await check('a hold carries the top change areas', async () => {
+  const repo = makeRepo();
+  mkdirSync(join(repo, 'Assets'), { recursive: true });
+  writeLines(repo, 'Assets/a.cs', 500, 600);
+  const home = makeHome();
+  storeWith(home, [{ repoRoot: repo }], { rules: { noticeSeconds: 10 } });
+  const result = await engineFor(home).tick();
+  const areas = result.results[0]?.hold?.areas;
+  assert(Array.isArray(areas) && areas.length > 0, `areas missing: ${JSON.stringify(result.results[0]?.hold)}`);
+  equal(areas[0].area, 'Assets', 'the busiest directory is summarised');
 });
 
 await check('answering a notice that already fired is harmless', async () => {

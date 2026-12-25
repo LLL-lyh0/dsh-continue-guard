@@ -35,6 +35,11 @@ window.__ModuleLoader__.load({
       probe: 'api/dsh-continue-guard/probe',
       network: 'api/dsh-continue-guard/network',
       handoff: 'api/dsh-continue-guard/handoff',
+      triggers: 'api/dsh-continue-guard/triggers',
+      triggersCreate: 'api/dsh-continue-guard/triggersCreate',
+      triggersCancel: 'api/dsh-continue-guard/triggersCancel',
+      restartStatus: 'api/dsh-continue-guard/restartStatus',
+      restartApp: 'api/dsh-continue-guard/restartApp',
     };
     /** What the composer would have sent had the user typed it themselves. */
     const DEFAULT_TEXT = '继续';
@@ -149,6 +154,57 @@ window.__ModuleLoader__.load({
         noticeForced: '静默期已到上限',
         noticeSeconds: '提交前提示（秒）',
         noticeHint2: '判定要提交后，先弹提示让你有机会延后。0 = 不提示，直接提交。不操作仍会照常提交。',
+        noticeCountdown: (s) => `${s} 秒后自动提交`,
+        trig: '自动触发',
+        trigWithCount: (n) => `自动触发 ${n}`,
+        trigTitle: '自动触发：给本会话添加定时或「本轮结束后」的提示词，并在这里查看 / 取消',
+        trigPanelTitle: '自动触发（本会话）',
+        trigClose: '收起',
+        trigEmpty: '本会话还没有自动触发。',
+        trigKindTimer: '定时',
+        trigKindTurnEnd: '本轮回复结束后',
+        trigKind: '触发方式',
+        trigAfter: '多久之后',
+        trigAfterPlaceholder: '数字',
+        trigUnit: '时间单位',
+        trigUnitSeconds: '秒',
+        trigUnitMinutes: '分钟',
+        trigUnitHours: '小时',
+        trigLabel: '备注（可选）',
+        trigLabelPlaceholder: '给这个触发起个短名字',
+        trigPrompt: '触发提示词',
+        trigPromptPlaceholder: '到点或本轮结束后，要发回本会话的提示词（必填）',
+        trigAdd: '添加触发',
+        trigAdding: '添加中…',
+        trigCancel: '取消',
+        trigCancelBusy: '取消中…',
+        trigAdded: '已添加。到点会在本会话里自动发送提示词。',
+        trigCancelled: '已取消',
+        trigFailed: '操作失败：',
+        trigNeedPrompt: '请填写触发提示词',
+        trigNeedAfter: '请填写大于 0 的等待时间',
+        trigLoadFailed: '读取触发列表失败：',
+        trigDue: '计划',
+        trigDueUnknown: '时间未知',
+        trigSent: '已发送',
+        trigSendFailed: '发送失败',
+        trigRetryAfter: (s) => `${s} 秒后重试`,
+        trigHistory: '最近发送',
+        trigTooLong: (n) => `提示词太长（${n} 字），上限 8000 字`,
+        trigStatusDone: '已完成',
+        trigStatusFailed: '失败',
+        trigTooMany: '待处理触发已达上限',
+        trigNoSession: '拿不到当前会话，无法添加',
+        restart: '重启',
+        restartBusy: '正在重启…',
+        restartTitle: '完全退出 DeepSeek Harness（应用与 Host 都关闭），然后重新启动',
+        restartConfirmTitle: '重启 DeepSeek Harness？',
+        restartConfirmBody: '将完全退出当前应用与所有运行中的 Host 进程，再重新启动。正在跑的任务会中断；配置、会话记录和已保存的插件设置都会保留。',
+        restartConfirmOk: '完全重启',
+        restartConfirmCancel: '取消',
+        restartFailed: '重启失败：',
+        restartAlready: '正在重启中，请稍候…',
+        restartReconnecting: '正在重启，应用会自动回来…',
       },
       en: {
         resume: 'Continue',
@@ -179,6 +235,54 @@ window.__ModuleLoader__.load({
         noticeForced: 'quiet period capped',
         noticeSeconds: 'Notice before committing (seconds)',
         noticeHint2: 'Once a commit is decided, show it first so it can be postponed. 0 disables it; doing nothing still commits.',
+        noticeCountdown: (s) => `Auto-commit in ${s}s`,
+        trig: 'Auto triggers',
+        trigWithCount: (n) => `Auto triggers ${n}`,
+        trigTitle: 'Auto triggers: add a timed or end-of-reply prompt for this session, and view or cancel them here',
+        trigPanelTitle: 'Auto triggers (this session)',
+        trigClose: 'Collapse',
+        trigEmpty: 'No auto triggers for this session yet.',
+        trigKindTimer: 'Timer',
+        trigKindTurnEnd: 'When the reply finishes',
+        trigKind: 'Trigger',
+        trigAfter: 'Wait for',
+        trigAfterPlaceholder: 'number',
+        trigUnit: 'Unit',
+        trigUnitSeconds: 'seconds',
+        trigUnitMinutes: 'minutes',
+        trigUnitHours: 'hours',
+        trigLabel: 'Note (optional)',
+        trigLabelPlaceholder: 'A short name for this trigger',
+        trigPrompt: 'Trigger prompt',
+        trigPromptPlaceholder: 'Prompt sent back to this session when the trigger fires (required)',
+        trigAdd: 'Add trigger',
+        trigAdding: 'Adding…',
+        trigCancel: 'Cancel',
+        trigCancelBusy: 'Cancelling…',
+        trigAdded: 'Added. The prompt is delivered into this session when due.',
+        trigCancelled: 'Cancelled',
+        trigFailed: 'Action failed: ',
+        trigNeedPrompt: 'Please enter the trigger prompt',
+        trigNeedAfter: 'Please enter a wait time greater than 0',
+        trigLoadFailed: 'Could not load triggers: ',
+        trigDue: 'Due',
+        trigDueUnknown: 'time unknown',
+        trigSent: 'sent',
+        trigSendFailed: 'delivery failed',
+        trigRetryAfter: (s) => `retrying in ${s}s`,
+        trigHistory: 'Recent deliveries',
+        trigTooMany: 'Too many pending triggers',
+        trigNoSession: 'No current session; cannot add',
+        restart: 'Restart',
+        restartBusy: 'Restarting…',
+        restartTitle: 'Fully quit DeepSeek Harness (app and host) and start it again',
+        restartConfirmTitle: 'Restart DeepSeek Harness?',
+        restartConfirmBody: 'This fully quits the app and its running host process, then starts it again. Tasks currently running are interrupted; configuration, sessions and plugin settings are kept.',
+        restartConfirmOk: 'Restart now',
+        restartConfirmCancel: 'Cancel',
+        restartFailed: 'Restart failed: ',
+        restartAlready: 'Restart already in progress…',
+        restartReconnecting: 'Restarting — the app will come back…',
       },
     };
 
@@ -400,6 +504,19 @@ window.__ModuleLoader__.load({
        */
       const [notice, setNotice] = React.useState(null);
       const [noticeBusy, setNoticeBusy] = React.useState('');
+      const noticeRef = React.useRef(null);
+      // Identity of the notice this component is currently handling, and holds we
+      // have already answered (commit/postpone). The 4s poll and the seen/auto-
+      // commit effects can otherwise fight over `notice`: a stale poll resurrects
+      // a card we just dismissed, or re-renders it with an older deadline, which
+      // shows up as the popup flickering back several times inside one window.
+      const answeredRef = React.useRef(new Set());
+      // Identity is `repoRoot|at` — stable across the `seen`-driven deadline
+      // change. Including expiresAt would let a stale poll (old deadline) look
+      // like a different hold and replace our updated one, restarting the flicker.
+      const holdKey = (row) => row && row.hold
+        ? `${row.repoRoot}|${row.hold.at}`
+        : null;
       React.useEffect(() => {
         let alive = true;
         const poll = async () => {
@@ -410,7 +527,23 @@ window.__ModuleLoader__.load({
             const payload = await response.json();
             if (!alive || payload?.ok !== true) return;
             const rows = Array.isArray(payload.value?.repos) ? payload.value.repos : [];
-            setNotice(rows.find((row) => row?.hold !== null && row?.hold !== undefined) ?? null);
+            const pending = rows.find((row) => row?.hold !== null && row?.hold !== undefined);
+            const key = holdKey(pending);
+            if (key === null || answeredRef.current.has(key)) {
+              // No hold, or one we already committed/postponed: never resurrect it.
+              setNotice((current) => current === null ? current : null);
+              return;
+            }
+            setNotice((current) => {
+              const currentKey = holdKey(current);
+              // Same hold, already on screen: keep OUR copy (which carries the
+              // seen-updated deadline) rather than a possibly stale poll snapshot.
+              if (currentKey === key) return current;
+              // A genuinely new hold: show it. Answered keys are left in the
+              // set — they are keyed by hold identity (repoRoot|at), so an old
+              // entry can never collide with a future hold.
+              return pending;
+            });
           } catch {
             // Best effort: a notice that fails to load must never disturb the pill.
           }
@@ -421,14 +554,62 @@ window.__ModuleLoader__.load({
         const timer = setInterval(poll, 4000);
         return () => { alive = false; clearInterval(timer); };
       }, []);
+      // Keep a ref so the ticking effect can fire the commit the instant the
+      // deadline passes, without waiting up to 4s for the next status poll.
+      noticeRef.current = notice;
+      // On FIRST seeing a hold, tell the host so it restarts the notice window
+      // from this moment — the card gets a full `noticeSeconds` even if the poll
+      // found it late. `seen` is idempotent on the host, so re-renders are safe.
+      React.useEffect(() => {
+        if (!notice || !notice.hold || notice.hold.seen === true) return;
+        const key = holdKey(notice);
+        // Only ack once per hold identity. Without this guard, a re-render caused
+        // by the ticker could re-send `seen`; although the host is idempotent, the
+        // returned hold would replace our copy and retrigger this very effect.
+        if (answeredRef.current.has(`seen:${key}`)) return;
+        answeredRef.current.add(`seen:${key}`);
+        void snapFetch(SNAP_API.commitHold, { repoRoot: notice.repoRoot, action: 'seen' })
+          .then((result) => {
+            if (result?.ok === true && result.value?.hold) setNotice((current) =>
+              current && holdKey(current) === key
+                ? { ...current, hold: result.value.hold }
+                : current);
+          })
+          .catch(() => { /* best effort: the deadline still comes from the host */ });
+      }, [notice && notice.repoRoot, notice && notice.hold && notice.hold.seen]);
+      // Tick ~1Hz from the host's ABSOLUTE expiresAt. Whole seconds stay honest
+      // between polls, and when the window closes we commit immediately rather
+      // than letting the card sit at 0 until the next poll notices.
+      React.useEffect(() => {
+        if (!notice || !notice.hold || !notice.hold.expiresAt) return undefined;
+        const timer = setInterval(() => {
+          force();
+          const current = noticeRef.current;
+          if (!current || !current.hold) return;
+          if (Date.now() >= Number(current.hold.expiresAt)) {
+            const row = current;
+            // Mark answered BEFORE dismissing: the 4s poll must not bring this
+            // same hold back while the host is still writing the commit.
+            answeredRef.current.add(holdKey(row));
+            setNotice(null);
+            void snapFetch(SNAP_API.commitHold, { repoRoot: row.repoRoot, action: 'commit' })
+              .catch(() => { /* next poll reconciles if this raced a host-side commit */ });
+          }
+        }, 250);
+        return () => clearInterval(timer);
+      }, [notice && notice.hold && notice.hold.expiresAt]);
       const answerNotice = async (row, action) => {
         if (noticeBusy !== '') return;
+        // Close first, then act: pressing 立即提交 must not leave the card hanging.
+        // Mark answered so the poll cannot resurrect this hold mid-request.
+        answeredRef.current.add(holdKey(row));
+        setNotice(null);
         setNoticeBusy(action);
         try {
           await snapFetch(SNAP_API.commitHold, { repoRoot: row.repoRoot, action });
-          setNotice(null);
         } catch {
-          // Leave the card up; the next poll will correct it either way.
+          // Next poll shows a NEW hold if the change is still pending; the just
+          // answered one stays dismissed instead of flickering back.
         } finally {
           setNoticeBusy('');
         }
@@ -618,6 +799,20 @@ window.__ModuleLoader__.load({
           h('div', { style: S.meta },
             `${notice.hold.files} ${t.noticeFiles} · +${notice.hold.added}/-${notice.hold.deleted} · ${notice.hold.lines} ${t.noticeLines}`,
             notice.hold.forced ? ` · ${t.noticeForced}` : ''),
+          // Brief "what is about to be committed": the busiest directories and
+          // their +/- counts. Best effort — a hold written by an older version
+          // has no areas, in which case this line is simply absent.
+          Array.isArray(notice.hold.areas) && notice.hold.areas.length > 0
+            ? h('div', { style: { ...S.meta, lineHeight: '1.5' } },
+              notice.hold.areas.slice(0, 4).map((area) =>
+                h('div', { key: area.area, style: { display: 'flex', justifyContent: 'space-between', gap: '8px' } },
+                  h('span', { style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } },
+                    area.area),
+                  h('span', { style: { flexShrink: 0, fontVariantNumeric: 'tabular-nums' } },
+                    `${area.files} · +${area.added}/-${area.deleted}`))))
+            : null,
+          h('div', { style: { ...S.meta, color: 'var(--dsw-alias-warning-fg,#e0a83a)', fontVariantNumeric: 'tabular-nums', fontWeight: 600 } },
+            t.noticeCountdown(Math.max(0, Math.ceil((Number(notice.hold.expiresAt) - Date.now()) / 1000)))),
           h('div', { style: S.meta }, t.noticeHint),
           h('div', { style: { display: 'flex', gap: '8px', marginTop: '2px' } },
             h('button', {
@@ -1210,6 +1405,337 @@ window.__ModuleLoader__.load({
       );
     }
 
+
+    /* ── session-bound auto triggers: panel anchored to the composer dock ────── */
+
+    /** Fetch / post through the same document-relative routes the other surfaces use. */
+    async function triggerCall(path, body) {
+      try {
+        const response = await fetch(path, body === undefined
+          ? { credentials: 'same-origin', cache: 'no-store', headers: { accept: 'application/json' } }
+          : { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body), cache: 'no-store' });
+        const payload = await response.json().catch(() => null);
+        if (payload === null) return { ok: false, error: `HTTP ${response.status}` };
+        return payload;
+      } catch (error) {
+        return { ok: false, error: String(error?.message ?? error) };
+      }
+    }
+
+    /**
+     * The auto-trigger control shown in the composer dock next to the resume
+     * pill. Collapsed it is one pill with the count of pending triggers; open it
+     * lists this session's triggers (with kind, due time or retry state, and a
+     * cancel action) above a small form that adds a timed or end-of-reply
+     * trigger. The list is re-polled while open so a delivery/cancel shows up.
+     */
+    function TriggerPanel(props) {
+      const t = React.useMemo(pickCopy, []);
+      const sessionId = props.sessionId;
+      const [open, setOpen] = React.useState(false);
+      const [data, setData] = React.useState({ tasks: [], history: [], now: Date.now() });
+      const [loadError, setLoadError] = React.useState('');
+      const [notice, setNotice] = React.useState('');
+      const [busy, setBusy] = React.useState('');
+      const [kind, setKind] = React.useState('timer');
+      const [after, setAfter] = React.useState('10');
+      const [unit, setUnit] = React.useState('minutes');
+      const [label, setLabel] = React.useState('');
+      const [prompt, setPrompt] = React.useState('');
+
+      const load = React.useCallback(async () => {
+        if (sessionId === undefined || sessionId === null) return;
+        const payload = await triggerCall(API.triggers);
+        if (payload.ok === true && payload.value !== null && typeof payload.value === 'object') {
+          const all = { tasks: Array.isArray(payload.value.tasks) ? payload.value.tasks : [], history: Array.isArray(payload.value.history) ? payload.value.history : [], now: Number(payload.value.now) || Date.now() };
+          setData({ ...all, tasks: all.tasks.filter((task) => task.sessionId === sessionId), history: all.history.filter((row) => row.sessionId === sessionId) });
+          setLoadError('');
+        } else {
+          setLoadError(String(payload.error ?? 'HTTP error'));
+        }
+      }, [sessionId]);
+
+      React.useEffect(() => {
+        void load();
+        const timer = setInterval(() => { void load(); }, open ? 3000 : 15000);
+        return () => clearInterval(timer);
+      }, [load, open]);
+
+      React.useEffect(() => {
+        if (notice === '') return undefined;
+        const timer = setTimeout(() => setNotice(''), 4000);
+        return () => clearTimeout(timer);
+      }, [notice]);
+
+      if (sessionId === undefined || sessionId === null) return null;
+
+      const tasks = data.tasks;
+      const now = Number.isFinite(data.now) ? data.now : Date.now();
+      const unitMs = unit === 'seconds' ? 1000 : unit === 'hours' ? 3600000 : 60000;
+
+      const create = React.useCallback(async () => {
+        if (busy !== '') return;
+        setNotice('');
+        if (prompt.trim() === '') { setNotice(t.trigNeedPrompt); return; }
+        if (kind === 'timer') {
+          const n = Number(after);
+          if (!Number.isFinite(n) || n <= 0) { setNotice(t.trigNeedAfter); return; }
+        }
+        const body = { sessionId, kind, prompt: prompt.trim(), label: label.trim() };
+        if (kind === 'timer') body.afterSeconds = Math.max(1, Math.round((Number(after) * unitMs) / 1000));
+        setBusy('add');
+        const payload = await triggerCall(API.triggersCreate, body);
+        setBusy('');
+        if (payload.ok === true) {
+          setPrompt(''); setLabel(''); setNotice(t.trigAdded);
+          await load();
+        } else {
+          setNotice(`${t.trigFailed}${payload.error ?? 'unknown'}`);
+        }
+      }, [busy, prompt, kind, after, unitMs, label, sessionId, t, load]);
+
+      const cancel = React.useCallback(async (id) => {
+        if (busy !== '') return;
+        setBusy(id);
+        const payload = await triggerCall(API.triggersCancel, { id, sessionId });
+        setBusy('');
+        if (payload.ok === true) { setNotice(t.trigCancelled); await load(); }
+        else setNotice(`${t.trigFailed}${payload.error ?? 'unknown'}`);
+      }, [busy, sessionId, t, load]);
+
+      const count = tasks.length;
+      const labelText = count > 0 ? t.trigWithCount(count) : t.trig;
+      const formRow = { display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' };
+      const inputStyle = { ...S.input, flex: '1 1 160px', padding: '5px 8px', fontSize: '12px' };
+
+      return h('span', { style: { display: 'inline-flex', alignItems: 'center', gap: '6px', position: 'relative' }, 'data-dsh-continue-guard-triggers': NS },
+        h('button', {
+          type: 'button',
+          title: t.trigTitle,
+          'aria-label': t.trigTitle,
+          'aria-expanded': open,
+          'data-dsh-continue-guard-action': 'triggers',
+          style: { ...PILL_STYLE, opacity: open || count > 0 ? 1 : 0.72, ...(count > 0 ? DONE_STYLE : null) },
+          onClick: () => { setOpen(!open); setNotice(''); },
+        },
+          h('span', { 'aria-hidden': 'true' }, '⏱'),
+          h('span', null, labelText),
+        ),
+        open ? h('div', {
+          'data-dsh-continue-guard-trigger-panel': '',
+          style: {
+            position: 'fixed', right: '18px', bottom: '128px', zIndex: 60,
+            width: '380px', maxWidth: 'calc(100vw - 24px)', maxHeight: '70vh', overflowY: 'auto',
+            padding: '12px 14px', borderRadius: '10px',
+            border: '0.5px solid var(--dsw-alias-border-l2,#4a4a4a)',
+            background: 'var(--dsw-alias-bg-l2,#242424)',
+            boxShadow: '0 8px 28px rgba(0,0,0,.35)',
+            display: 'flex', flexDirection: 'column', gap: '10px',
+            color: 'var(--dsw-alias-label-primary,#eee)', fontSize: '12px', lineHeight: '1.5',
+          },
+        },
+          h('div', { style: { display: 'flex', alignItems: 'center', gap: '8px' } },
+            h('strong', { style: { fontSize: '13px', flex: '1 1 auto' } }, t.trigPanelTitle),
+            h('button', { type: 'button', style: S.btnDanger, onClick: () => { setOpen(false); setNotice(''); } }, t.trigClose),
+          ),
+          loadError !== '' ? h('div', { style: S.warn }, `${t.trigLoadFailed}${loadError}`) : null,
+          tasks.length === 0
+            ? h('div', { style: S.hint }, t.trigEmpty)
+            : h('div', { style: { display: 'flex', flexDirection: 'column', gap: '6px' } },
+              ...tasks.map((task) => {
+                const due = task.kind === 'timer' ? new Date(task.dueAt) : null;
+                const soon = new Date();
+                const dueText = due === null ? '' : `${t.trigDue}：${due.getFullYear()}-${String(due.getMonth() + 1).padStart(2, '0')}-${String(due.getDate()).padStart(2, '0')} ${String(due.getHours()).padStart(2, '0')}:${String(due.getMinutes()).padStart(2, '0')}:${String(due.getSeconds()).padStart(2, '0')}`;
+                void soon;
+                const retry = Number(task.notBefore) > now ? Math.max(1, Math.ceil((Number(task.notBefore) - now) / 1000)) : 0;
+                return h('div', { key: task.id, 'data-dsh-continue-guard-trigger': task.id, style: { ...S.repo, gap: '4px' } },
+                  h('div', { style: { display: 'flex', gap: '6px', alignItems: 'center' } },
+                    h('span', { style: { ...S.meta, flex: '0 0 auto' } }, task.kind === 'timer' ? t.trigKindTimer : t.trigKindTurnEnd),
+                    h('span', { style: { ...S.path, flex: '1 1 auto', fontSize: '12px' } }, task.label ? task.label : (String(task.prompt).slice(0, 40) + (String(task.prompt).length > 40 ? '…' : ''))),
+                    h('button', {
+                      type: 'button', style: S.btnDanger, disabled: busy !== '',
+                      'data-dsh-continue-guard-trigger-cancel': task.id,
+                      onClick: () => { void cancel(task.id); },
+                    }, busy === task.id ? t.trigCancelBusy : t.trigCancel),
+                  ),
+                  h('div', { style: S.hint }, `${dueText}${dueText !== '' ? ' · ' : ''}${String(task.prompt).slice(0, 120)}${String(task.prompt).length > 120 ? '…' : ''}`),
+                  retry > 0 ? h('div', { style: S.warn }, `${t.trigRetryAfter(retry)}${task.lastError ? ` · ${task.lastError}` : ''}`) : null,
+                );
+              }),
+            ),
+          h('div', { style: { borderTop: '0.5px solid var(--dsw-alias-border-l1,#3a3a3a)', paddingTop: '8px', display: 'flex', flexDirection: 'column', gap: '6px' } },
+            h('div', { style: formRow },
+              h('span', { style: S.meta }, t.trigKind),
+              h('button', {
+                type: 'button', style: { ...S.btn, ...(kind === 'timer' ? ACTIVE_STYLE : null) }, 'aria-pressed': kind === 'timer',
+                onClick: () => setKind('timer'),
+              }, t.trigKindTimer),
+              h('button', {
+                type: 'button', style: { ...S.btn, ...(kind === 'turn_end' ? ACTIVE_STYLE : null) }, 'aria-pressed': kind === 'turn_end',
+                onClick: () => setKind('turn_end'),
+              }, t.trigKindTurnEnd),
+            ),
+            kind === 'timer' ? h('div', { style: formRow },
+              h('span', { style: S.meta }, t.trigAfter),
+              h('input', { style: { ...inputStyle, flex: '0 0 90px', width: '90px' }, type: 'number', min: 1, step: 1, value: after, placeholder: t.trigAfterPlaceholder, 'aria-label': t.trigAfter, onChange: (event) => setAfter(event.target.value) }),
+              h('select', { style: { ...inputStyle, flex: '0 0 96px', width: '96px' }, value: unit, 'aria-label': t.trigUnit, onChange: (event) => setUnit(event.target.value) },
+                h('option', { value: 'seconds' }, t.trigUnitSeconds),
+                h('option', { value: 'minutes' }, t.trigUnitMinutes),
+                h('option', { value: 'hours' }, t.trigUnitHours),
+              ),
+            ) : null,
+            h('input', { style: inputStyle, type: 'text', value: label, placeholder: t.trigLabelPlaceholder, 'aria-label': t.trigLabel, onChange: (event) => setLabel(event.target.value) }),
+            h('textarea', { style: { ...S.input, minHeight: '54px', resize: 'vertical', padding: '6px 8px', fontSize: '12px', fontFamily: 'inherit' }, value: prompt, placeholder: t.trigPromptPlaceholder, 'aria-label': t.trigPrompt, rows: 2, onChange: (event) => setPrompt(event.target.value) }),
+            h('div', { style: formRow },
+              h('button', { type: 'button', style: S.btn, disabled: busy !== '', 'data-dsh-continue-guard-trigger-add': '', onClick: () => { void create(); } }, busy === 'add' ? t.trigAdding : t.trigAdd),
+              h('span', { style: { ...S.hint, flex: '1 1 auto' } }, t.trigTomato),
+            ),
+          ),
+          notice === '' ? null : h('div', { style: S.hint, role: 'status', 'aria-live': 'polite' }, notice),
+          data.history.length > 0 ? h('div', { style: { borderTop: '0.5px solid var(--dsw-alias-border-l1,#3a3a3a)', paddingTop: '6px' } },
+            h('div', { style: { ...S.meta, marginBottom: '4px' } }, t.trigHistory),
+            ...data.history.slice(0, 3).map((row, index) => h('div', { key: `${row.id}-${row.at}-${index}`, style: S.listItem },
+              h('span', { style: { flex: '0 0 auto' } }, row.outcome === 'sent' ? t.trigSent : (t.trigSendFailed + (row.error ? '：' + row.error : ''))),
+              h('span', { style: { flex: '1 1 auto', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, String(row.prompt ?? '').slice(0, 80)),
+            )),
+          ) : null,
+        ) : null,
+      );
+    }
+
+    /* ── full application restart pill (input-bar dock) ────────────────────── */
+
+    /**
+     * "Restart" pill on the composer dock. One click opens a small confirmation
+     * card (not window.confirm, which is blocked/odd inside some Electron shells);
+     * confirming POSTs restartApp with confirm:true and then polls the host's
+     * restart status until the connection drops and returns, at which point it
+     * reloads the page if the page itself stayed alive.
+     */
+    function RestartControl(props) {
+      const t = React.useMemo(pickCopy, []);
+      const [enabled, setEnabled] = React.useState(null);
+      const [confirmOpen, setConfirmOpen] = React.useState(false);
+      const [phase, setPhase] = React.useState('idle');
+      const [error, setError] = React.useState('');
+
+      const checkStatus = React.useCallback(async () => {
+        try {
+          const response = await fetch(API.restartStatus, { cache: 'no-store', credentials: 'same-origin', headers: { accept: 'application/json' } });
+          const payload = response.ok ? await response.json().catch(() => null) : null;
+          if (payload && payload.ok === true) {
+            setEnabled(payload.value?.enabled !== false);
+            if (payload.value?.status === 'restarting' || payload.value?.status === 'scheduled') setPhase('restarting');
+            return payload.value;
+          }
+        } catch {
+          /* host temporarily unreachable — expected during restart */
+        }
+        return null;
+      }, []);
+
+      React.useEffect(() => { void checkStatus(); }, [checkStatus]);
+
+      React.useEffect(() => {
+        if (phase !== 'restarting') return undefined;
+        let alive = true;
+        let sawDown = false;
+        const timer = setInterval(async () => {
+          try {
+            const r = await fetch(API.restartStatus, { cache: 'no-store', credentials: 'same-origin' });
+            const p = r.ok ? await r.json().catch(() => null) : null;
+            if (sawDown && p && p.ok === true) {
+              if (alive) window.location.reload();
+            } else if (!r.ok || !p || !p.ok) {
+              sawDown = true;
+            }
+          } catch {
+            sawDown = true;
+          }
+        }, 2000);
+        return () => { alive = false; clearInterval(timer); };
+      }, [phase]);
+
+      const onConfirm = React.useCallback(async () => {
+        if (phase === 'restarting') return;
+        setError('');
+        setPhase('requesting');
+        try {
+          const response = await fetch(API.restartApp, {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ confirm: true }),
+            cache: 'no-store',
+          });
+          const payload = await response.json().catch(() => null);
+          if (payload && payload.ok === true) {
+            setConfirmOpen(false);
+            setPhase('restarting');
+          } else if (payload && payload.code === 'restart_in_progress') {
+            setConfirmOpen(false);
+            setPhase('restarting');
+          } else {
+            setPhase('idle');
+            setError(String(payload?.error ?? `HTTP ${response.status}`));
+          }
+        } catch (err) {
+          // A connection reset right after confirm means the host already exited.
+          setConfirmOpen(false);
+          setPhase('restarting');
+        }
+      }, [phase]);
+
+      if (enabled !== true) return null;
+
+      const busy = phase === 'restarting' || phase === 'requesting';
+      return h('span', { style: { display: 'inline-flex', alignItems: 'center', gap: '6px', position: 'relative' }, 'data-dsh-continue-guard-restart': NS },
+        h('button', {
+          type: 'button',
+          title: phase === 'restarting' ? t.restartReconnecting : t.restartTitle,
+          'aria-label': phase === 'restarting' ? t.restartReconnecting : t.restartTitle,
+          'aria-expanded': confirmOpen,
+          disabled: busy,
+          'data-dsh-continue-guard-action': 'restart',
+          style: { ...PILL_STYLE, opacity: busy ? 0.7 : 0.72, ...(phase === 'restarting' ? ARMED_STYLE : null) },
+          onClick: () => { setError(''); setConfirmOpen(!confirmOpen); },
+        },
+          h('svg', { viewBox: '0 0 16 16', width: 11, height: 11, fill: 'none', stroke: 'currentColor', strokeWidth: 1.8, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': 'true', style: ICON_WRAP },
+            h('path', { d: 'M13.5 8a5.5 5.5 0 1 1-1.6-3.9' }),
+            h('path', { d: 'M13.6 2.5v2.8h-2.8' })),
+          h('span', null, phase === 'restarting' ? t.restartReconnecting : phase === 'requesting' ? t.restartBusy : t.restart),
+        ),
+        confirmOpen && !busy ? h('div', {
+          role: 'dialog',
+          'aria-label': t.restartConfirmTitle,
+          'data-dsh-continue-guard-restart-confirm': '',
+          style: {
+            position: 'fixed', right: '18px', bottom: '96px', zIndex: 70,
+            width: '310px', padding: '12px 14px', borderRadius: '10px',
+            border: '0.5px solid var(--dsw-alias-border-l2,#4a4a4a)',
+            background: 'var(--dsw-alias-bg-l2,#242424)',
+            boxShadow: '0 8px 28px rgba(0,0,0,.35)',
+            display: 'flex', flexDirection: 'column', gap: '8px',
+            color: 'var(--dsw-alias-label-primary,#eee)', fontSize: '12px', lineHeight: '1.5',
+          },
+        },
+          h('div', { style: { fontWeight: 600, fontSize: '13px' } }, t.restartConfirmTitle),
+          h('div', { style: S.hint }, t.restartConfirmBody),
+          h('div', { style: { display: 'flex', gap: '8px', marginTop: '2px' } },
+            h('button', {
+              type: 'button', style: { ...S.btn, ...ARMED_STYLE }, 'data-dsh-continue-guard-restart-ok': '',
+              onClick: () => { void onConfirm(); },
+            }, t.restartConfirmOk),
+            h('button', {
+              type: 'button', style: S.btnDanger,
+              onClick: () => setConfirmOpen(false),
+            }, t.restartConfirmCancel),
+          ),
+          error !== '' ? h('div', { style: S.warn }, `${t.restartFailed}${error}`) : null,
+        ) : null,
+      );
+    }
+
     const SNAPSHOT_SECTION_ID = `${NS}-snapshots`;
     /** Settings nav position: after 开机自启动 (66), before MCP 连接器 (80). */
     const SNAPSHOT_SECTION_ORDER = 68;
@@ -1245,6 +1771,27 @@ window.__ModuleLoader__.load({
           // 10; sit after both so nothing shipped gets pushed left.
           order: 12,
         }, ContinueButton));
+        // Session-bound auto triggers: the pill + its floating management panel
+        // ride the composer dock beside the continue pill. Registration failures
+        // are contained so a slot mismatch never takes the main pill down.
+        try {
+          ctx.slots.inject('conversation.composer.dock', () => ctx.slots.register({
+            name: 'conversation.composer.dock',
+            id: `${NS}-triggers`,
+            order: 13,
+          }, TriggerPanel));
+        } catch (error) {
+          console.error(`[${NS}] 自动触发面板注册失败：`, error);
+        }
+        try {
+          ctx.slots.inject('conversation.composer.dock', () => ctx.slots.register({
+            name: 'conversation.composer.dock',
+            id: `${NS}-restart`,
+            order: 14,
+          }, RestartControl));
+        } catch (error) {
+          console.error(`[${NS}] 重启按钮注册失败：`, error);
+        }
         // The snapshot page must never take the pill down with it: a throw inside
         // the settings registration is caught so a host whose slot shape differs
         // still keeps the button.

@@ -846,21 +846,40 @@ await checkAsync('the scan obeys its cap and its switches', async () => {
   const logs = [1, 2, 3, 4].map((n) => ({ sessionId: `session-${n}`, project: 'p', file: `f${n}`, mtimeMs: n }));
   const run = async (config) => {
     const seeded = [];
+    const woken = [];
+    const queue = new Set();
     const summary = await recoverInterruptedSessions({
       config: normalizeConfig(config),
-      core: { observeInterrupt: (id) => seeded.push(id) },
+      core: {
+        observeInterrupt: (id) => seeded.push(id),
+        reasonAllowed: () => true,
+        deferStartupWake: (id) => { queue.add(id); },
+        cancelStartupWake: (id) => { queue.delete(id); },
+      },
       home: 'D:/home',
       listLogs: () => logs,
       readTail: () => logLine({ type: 'turn/start' }),
+      wake: async (id) => { woken.push(id); },
     });
-    return { seeded, summary };
+    return { seeded, woken, deferred: [...queue], summary };
   };
+  // The cap bounds IMMEDIATE WAKES, not how much of the disk is examined. It used
+  // to stop the loop, which meant a session past the cap was never even classified,
+  // never got an episode, and could never be rediscovered by `sweep()` — the
+  // "only some sessions continue after a restart" report. Every interrupted
+  // session is seeded now; the ones past the cap wait in the deferred queue.
   const capped = await run({ startupResumeLimit: 2 });
-  assert.deepEqual(capped.seeded, ['session-1', 'session-2'], 'the newest are taken first, up to the cap');
+  assert.deepEqual(capped.seeded, ['session-1', 'session-2', 'session-3', 'session-4'],
+    'every interrupted session is examined and seeded, so none can be stranded');
+  assert.deepEqual(capped.woken, ['session-1', 'session-2'], 'the newest are woken first, up to the cap');
+  assert.deepEqual(capped.deferred, ['session-3', 'session-4'], 'the rest are queued for a staggered wake, not dropped');
   assert.equal(capped.summary.scanned, 4);
   assert.deepEqual((await run({ startupResume: false })).seeded, [], 'the startup switch turns the scan off');
   assert.deepEqual((await run({ autoResume: false })).seeded, [], 'recovery is an auto-resume, so it obeys that switch too');
-  assert.deepEqual((await run({ startupResumeLimit: 0 })).seeded, [], 'a zero cap means never');
+  const none = await run({ startupResumeLimit: 0 });
+  assert.deepEqual(none.seeded, ['session-1', 'session-2', 'session-3', 'session-4'], 'a zero cap still examines every log');
+  assert.deepEqual(none.woken, [], 'a zero cap means never wake immediately');
+  assert.deepEqual(none.deferred, ['session-1', 'session-2', 'session-3', 'session-4'], 'a zero cap defers them all');
 });
 
 await checkAsync('only an episode the policy would resume takes a startup slot', async () => {
@@ -1505,9 +1524,23 @@ await checkAsync('reopening gives up after a bounded number of tries', async () 
   scheduler.resolveAgent = () => undefined;
   scheduler.observeInterrupt('s-rev3', 'host.exit', {}, 1);
   await new Promise((resolve) => setImmediate(resolve));
+  // Retries are driven by `sweep()` (the queue pump), not by bare `evaluate`:
+  // a session whose reopen failed is re-queued, and the queue is the only path
+  // that wakes a session with no agent on a schedule.
+  //
+  // Spacing is asserted FIRST and without moving the clock: a session that just
+  // failed must not be retried on the very next beat. Without this, "bounded
+  // attempts" would still pass while the plugin hammered the host once per sweep.
+  const afterFirstFailure = attempts;
+  assert.equal(afterFirstFailure, 1, `the first attempt must have happened, got ${afterFirstFailure}`);
+  scheduler.sweep();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(attempts, afterFirstFailure,
+    'a reopen that just failed must wait out its backoff instead of retrying on the next beat');
+
   for (let i = 0; i < 12; i += 1) {
     clock.advance(500);
-    scheduler.evaluate('s-rev3', 'test');
+    scheduler.sweep();
     await new Promise((resolve) => setImmediate(resolve));
   }
   assert.equal(attempts, 5, `reopening must stop at WAKE_ATTEMPTS (5), tried ${attempts}`);
@@ -1543,7 +1576,7 @@ await checkAsync('a new interruption earns fresh reopen attempts', async () => {
   await new Promise((resolve) => setImmediate(resolve));
   for (let i = 0; i < 8; i += 1) {
     clock.advance(500);
-    scheduler.evaluate('s-rev5', 'test');
+    scheduler.sweep();
     await new Promise((resolve) => setImmediate(resolve));
   }
   const spent = attempts;
@@ -1553,6 +1586,349 @@ await checkAsync('a new interruption earns fresh reopen attempts', async () => {
   scheduler.observeInterrupt('s-rev5', 'host.exit', {}, 2);
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(attempts, spent + 1, 'a new episode must be allowed to try reopening again');
+});
+
+// ── the two reported symptoms, pinned ───────────────────────────────────────
+//
+// Both tests below exist because the user reported them, not because the code
+// looked suspicious: "触发不完全稳定" and "重启后只有部分会话会正确接续".
+
+await checkAsync('a slow heartbeat does not make a fresh measurement look stale', async () => {
+  // The window used to be a bare 15 s while this machine's heartbeat became 30 s
+  // (the 2026-12-05 concurrency brake). For half of every cycle `lastProbeFresh()`
+  // was false, so `evaluate` diverted to `runProbe` instead of arming and
+  // `deliverResume` answered `offline` — a scheduled resume cancelled by its own
+  // probe having aged out. The window must outlive one heartbeat.
+  const { scheduler, clock } = makeScheduler({ config: { netCheckIntervalMs: 30000, resumeDelayMs: 2000 } });
+  assert.equal(scheduler.probeFreshMs(), 35000, 'window must exceed the 30 s heartbeat');
+
+  // Put a real measurement on the clock, then walk 20 s — past the old 15 s
+  // constant, still inside one heartbeat.
+  await scheduler.checkNetwork('test');
+  clock.advance(20000);
+  assert.equal(scheduler.lastProbeFresh(), true,
+    '20 s after a measurement with a 30 s heartbeat must still count as fresh');
+
+  // `upstream.tool-leak` is a reason the policy always allows and — unlike
+  // `network.*` — it does not invalidate the measurement on the way in
+  // (`observeInterrupt` clears `lastProbe` for transport failures on purpose, so
+  // using one here would test the invalidation rather than the window).
+  scheduler.observeInterrupt('s-fresh', 'upstream.tool-leak', {}, 1);
+  assert.equal(scheduler.snapshot('s-fresh').armed, true,
+    'a stopped session must arm from a measurement younger than one heartbeat');
+});
+
+await checkAsync('a manual click during an automatic send waits instead of being swallowed', async () => {
+  // "I pressed 继续 and nothing happened": the automatic timer had a send in
+  // flight, and the click came back as `in-flight` with no user-visible effect.
+  const { scheduler, clock } = makeScheduler({ config: { minResumeGapMs: 0 } });
+  let releaseAuto;
+  const autoGate = new Promise((resolve) => { releaseAuto = resolve; });
+  let call = 0;
+  scheduler.deliver = async (_a, text) => {
+    call += 1;
+    if (call === 1) await autoGate; // the automatic send stays in flight
+  };
+  scheduler.resolveAgent = () => ({ status: 'idle', inbox: { nextTurn: [], nextStep: [] } });
+
+  // Get a genuine automatic attempt in flight through the real path.
+  await scheduler.checkNetwork('test');
+  scheduler.observeInterrupt('s-click', 'upstream.tool-leak', {}, 1);
+  assert.equal(scheduler.snapshot('s-click').armed, true, 'the automatic attempt must be armed');
+  // Fire the armed timer; it calls deliverResume, whose deliver blocks on the gate.
+  await fireArmed(clock, scheduler);
+  assert.equal(scheduler.snapshot('s-click').inFlight, true, 'the automatic send must still be in flight');
+
+  const manual = scheduler.resumeNow('s-click');
+  await new Promise((resolve) => setImmediate(resolve));
+  releaseAuto();
+  const manualResult = await manual;
+
+  assert.equal(manualResult.ok, true, `the click must go out, got ${JSON.stringify(manualResult)}`);
+  assert.equal(call, 2, `both sends must land, got ${call}`);
+});
+
+await checkAsync('two clicks in the same tick still cannot double-send', async () => {
+  // The counterpart to the test above: an operator pressing twice is a double
+  // click, not two requests. Only a MANUAL-vs-AUTOMATIC collision may queue.
+  const { scheduler, sent } = makeScheduler();
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  scheduler.deliver = async (_a, text) => { sent.push(text); await gate; };
+  scheduler.resolveAgent = () => ({ status: 'idle', inbox: { nextTurn: [], nextStep: [] } });
+
+  const first = scheduler.resumeNow('s-dbl');
+  const second = scheduler.resumeNow('s-dbl');
+  await new Promise((resolve) => setImmediate(resolve));
+  release();
+  await Promise.all([first, second]);
+  assert.equal(sent.length, 1, `two clicks are one send, got ${sent.length}`);
+});
+
+await checkAsync('a deferred startup wake is pumped one per sweep, not dropped', async () => {
+  // The coverage half of the report. `startupResumeLimit` used to stop the scan,
+  // so a session past it was never classified, never seeded, and — because `sweep`
+  // only walks existing episodes — never retried. It stayed dead until a person
+  // opened it. The queue makes the cap a concurrency brake instead of a discard.
+  const agents = new Map();
+  const { scheduler } = makeScheduler({
+    wake: async (sessionId) => { agents.set(sessionId, makeAgent('idle')); },
+  });
+  scheduler.resolveAgent = (sessionId) => agents.get(sessionId);
+
+  for (const id of ['s-q1', 's-q2', 's-q3']) {
+    // The real scan queues BEFORE seeding, so the seeding `evaluate` → `revive`
+    // finds the session already waiting and leaves it to the queue.
+    scheduler.deferStartupWake(id);
+    scheduler.observeInterrupt(id, 'process.exit', {}, 1);
+  }
+  assert.equal(scheduler.startupQueue.length, 3, 'all three are queued');
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(agents.size, 0, 'seeding alone must not wake them all at once');
+
+  // One beat wakes exactly one, so a boot never reproduces the eight-agent burst.
+  scheduler.sweep();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(agents.size, 1, `one wake per sweep, got ${agents.size}`);
+  assert.equal(scheduler.startupQueue.length, 2, 'the rest stay queued');
+
+  scheduler.sweep();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(agents.size, 2, 'the next beat promotes the next session');
+});
+
+await checkAsync('a closed startup gate refuses every reopen, and reopening opens it', async () => {
+  // The gate used to protect nothing: seeding an episode ran `evaluate`, which
+  // found no agent and called `revive` — before the scan ever awaited `isReady`.
+  // The very session the gate classified had already been woken past it.
+  let wakes = 0;
+  const { scheduler } = makeScheduler({
+    wake: async () => { wakes += 1; throw new Error('should not run yet'); },
+  });
+  scheduler.resolveAgent = () => undefined;
+  scheduler.startupGateClosed = true;
+
+  scheduler.observeInterrupt('s-gate', 'host.exit', {}, 1);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(wakes, 0, 'no wake may run while the preset gate is closed');
+  assert.ok(scheduler.startupQueue.includes('s-gate'),
+    'the refused wake is queued, so it is not lost');
+
+  // Opening the gate lets the queue drain on the next beat.
+  scheduler.startupGateClosed = false;
+  scheduler.sweep();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(wakes, 1, 'once the gate opens the session is reopened');
+});
+
+// ── session-bound automatic triggers ────────────────────────────────────────
+
+const triggersMod = await import('../lib/triggers.js');
+const { TriggerManager, normalizeTask, loadTriggerStore, saveTriggerStore, triggersFile, MAX_DELIVERY_ATTEMPTS } = triggersMod;
+
+function makeTriggerHarness(options = {}) {
+  const dir = mkdtempSync(join(tmpdir(), 'cg-triggers-'));
+  const file = join(dir, 'triggers.json');
+  let clock = options.start ?? 1_000_000;
+  const timers = [];
+  let timerSeq = 0;
+  const sent = [];
+  const wakes = [];
+  const agents = new Map();
+  const manager = new TriggerManager({
+    file,
+    now: () => clock,
+    setTimeout: (fn, ms) => { const id = ++timerSeq; timers.push({ id, fn, ms, at: clock + ms, cleared: false }); return id; },
+    clearTimeout: (id) => { const row = timers.find((x) => x.id === id); if (row) row.cleared = true; },
+    resolveAgent: (sessionId) => agents.get(sessionId),
+    wake: async (sessionId) => { wakes.push(sessionId); const agent = { ...makeAgent('idle'), session: { id: sessionId }, followups: [] }; agents.set(sessionId, agent); return agent; },
+    buildMessage: async (text) => ({ role: 'user', id: 'm-' + text, source: { kind: 'plugin:dsh-continue-guard', plugin: 'dsh-continue-guard' }, content: [{ type: 'text', text }] }),
+    deliver: (agent, message) => { sent.push({ sessionId: agent.session.id, message }); agent.followups.push(message); },
+    log: { info() {}, warn() {} },
+  });
+  // TriggerManager's constructor arms the timer for tasks already on disk; the
+  // harness-created timers above are recorded as the manager schedules new ones.
+  const advance = async (ms) => {
+    const target = clock + ms;
+    for (;;) {
+      const due = timers.filter((x) => !x.cleared && !x.fired && x.at <= target).sort((a, b) => a.at - b.at)[0];
+      if (!due) break;
+      clock = due.at;
+      due.fired = true;
+      due.fn();
+      for (let i = 0; i < 6; i += 1) await new Promise((resolve) => setImmediate(resolve));
+    }
+    clock = target;
+  };
+  const flush = async () => { for (let i = 0; i < 6; i += 1) await new Promise((resolve) => setImmediate(resolve)); };
+  const cleanup = () => { manager.dispose(); try { rmSync(dir, { recursive: true, force: true }); } catch {} };
+  return { manager, file, timers, sent, wakes, agents, advance, flush, cleanup, now: () => clock };
+}
+
+await checkAsync('a timer trigger fires once at its due time with the stored prompt', async () => {
+  const h = makeTriggerHarness();
+  try {
+    const created = h.manager.create({ sessionId: 's-a', kind: 'timer', prompt: '检查构建', label: 'build', dueAt: h.now() + 5000, createdBy: 'panel' });
+    assert.equal(created.ok, true, JSON.stringify(created));
+    assert.equal(h.sent.length, 0, 'nothing is sent before the due time');
+    await h.advance(4999);
+    assert.equal(h.sent.length, 0, 'still nothing one ms before due');
+    await h.advance(1);
+    assert.equal(h.sent.length, 1, 'exactly one delivery at due time');
+    assert.equal(h.sent[0].sessionId, 's-a', 'delivered to the bound session');
+    assert.equal(h.sent[0].message.content[0].text, '检查构建', 'the stored prompt is the delivered text');
+    assert.equal(h.sent[0].message.source.kind, 'plugin:dsh-continue-guard', 'attributed to the plugin, not the user');
+    assert.equal(h.manager.list().tasks.length, 0, 'one-shot: the task is gone after firing');
+    assert.equal(h.manager.list().history.length, 1, 'the delivery is recorded in history');
+    await h.advance(60000);
+    assert.equal(h.sent.length, 1, 'it never fires a second time');
+  } finally { h.cleanup(); }
+});
+
+await checkAsync('a turn_end trigger fires only after a completed turn of its own session', async () => {
+  const h = makeTriggerHarness();
+  try {
+    const a = h.manager.create({ sessionId: 's-a', kind: 'turn_end', prompt: '总结进展', createdBy: 'tool' });
+    const b = h.manager.create({ sessionId: 's-b', kind: 'turn_end', prompt: '别的会话', createdBy: 'tool' });
+    assert.equal(a.ok && b.ok, true);
+    h.agents.set('s-a', { ...makeAgent('idle'), session: { id: 's-a' }, followups: [] });
+    h.agents.set('s-b', { ...makeAgent('idle'), session: { id: 's-b' }, followups: [] });
+    assert.equal(h.manager.onTurnEnd('s-b'), 1, 'only s-b has a due trigger');
+    await h.flush();
+    assert.equal(h.sent.length, 1);
+    assert.equal(h.sent[0].sessionId, 's-b');
+    assert.equal(h.sent[0].message.content[0].text, '别的会话');
+    assert.equal(h.manager.onTurnEnd('s-b'), 0, 'the s-b trigger is consumed and cannot fire twice');
+    assert.equal(h.manager.listForSession('s-a').length, 1, 's-a trigger is untouched by s-b turn end');
+    assert.equal(h.manager.onTurnEnd('s-a'), 1, 's-a fires on its own turn end');
+    await h.flush();
+    assert.equal(h.sent.length, 2);
+    assert.equal(h.sent[1].sessionId, 's-a');
+  } finally { h.cleanup(); }
+});
+
+await checkAsync('a trigger wakes a dormant bound session through the shared wake path', async () => {
+  const h = makeTriggerHarness();
+  try {
+    h.manager.create({ sessionId: 's-dormant', kind: 'timer', prompt: '继续任务', dueAt: h.now() + 1000 });
+    await h.advance(1000);
+    assert.deepEqual(h.wakes, ['s-dormant'], 'wake was called for the dormant session');
+    assert.equal(h.sent.length, 1);
+    assert.equal(h.sent[0].sessionId, 's-dormant');
+  } finally { h.cleanup(); }
+});
+
+await checkAsync('a failed delivery is retried with backoff and eventually recorded as failed', async () => {
+  const h = makeTriggerHarness();
+  try {
+    let failures = 0;
+    h.manager.deliver = () => { failures += 1; throw new Error('inbox refused'); };
+    h.manager.create({ sessionId: 's-f', kind: 'timer', prompt: 'x', dueAt: h.now() + 100 });
+    await h.advance(100);
+    assert.equal(failures, 1, 'first attempt failed');
+    assert.equal(h.manager.listForSession('s-f')[0].attempts, 1, 'attempt counted');
+    assert.ok(h.manager.listForSession('s-f')[0].notBefore > h.now(), 'a retry is scheduled in the future');
+    // let the backoff ladder run out
+    for (let i = 0; i < MAX_DELIVERY_ATTEMPTS + 2; i += 1) await h.advance(120000);
+    assert.equal(failures, MAX_DELIVERY_ATTEMPTS, 'delivery stops after the attempt cap');
+    assert.equal(h.manager.listForSession('s-f').length, 0, 'the abandoned task is no longer pending');
+    assert.equal(h.manager.list().history[0].outcome, 'failed', 'failure is visible in history');
+  } finally { h.cleanup(); }
+});
+
+await check('trigger rules are persisted across a restart and cancel removes one', async () => {
+  const h = makeTriggerHarness();
+  try {
+    const t1 = h.manager.create({ sessionId: 's-p', kind: 'timer', prompt: 'p1', dueAt: h.now() + 5000, createdBy: 'panel' });
+    const t2 = h.manager.create({ sessionId: 's-p', kind: 'turn_end', prompt: 'p2', createdBy: 'tool' });
+    assert.equal(h.manager.cancel(t1.task.id).ok, true, 'cancel first');
+    assert.equal(h.manager.cancel(t1.task.id).ok, false, 'cancelling again reports not found');
+    const again = new TriggerManager({ file: h.file, now: h.now, setTimeout: () => 1, clearTimeout: () => {}, resolveAgent: () => undefined, log: { info() {}, warn() {} } });
+    const loaded = again.list();
+    assert.equal(loaded.tasks.length, 1, 'only the uncancelled task survives a restart');
+    assert.equal(loaded.tasks[0].id, t2.task.id);
+    assert.equal(loaded.tasks[0].prompt, 'p2');
+    again.dispose();
+  } finally { h.cleanup(); }
+});
+
+await check('trigger validation refuses empty prompts, bad kinds and past times', async () => {
+  const h = makeTriggerHarness();
+  try {
+    assert.equal(h.manager.create({ sessionId: 's-v', kind: 'timer', prompt: '  ', dueAt: h.now() + 1000 }).code, 'invalid_prompt');
+    assert.equal(h.manager.create({ sessionId: 's-v', kind: 'never', prompt: 'x' }).code, 'invalid_trigger');
+    assert.equal(h.manager.create({ sessionId: '', kind: 'turn_end', prompt: 'x' }).code, 'invalid_session');
+    assert.equal(h.manager.create({ sessionId: 's-v', kind: 'timer', prompt: 'x' }).code, 'invalid_time');
+    assert.equal(h.manager.create({ sessionId: 's-v', kind: 'turn_end', prompt: 'x', label: 'ok' }).ok, true);
+    assert.equal(normalizeTask({ kind: 'timer', sessionId: 's', prompt: 'x', dueAt: -1 }), null);
+  } finally { h.cleanup(); }
+});
+
+await check('trigger cancel is fenced to the owning session', async () => {
+  const h = makeTriggerHarness();
+  try {
+    const t = h.manager.create({ sessionId: 's-owner', kind: 'turn_end', prompt: 'x' });
+    assert.equal(h.manager.cancel(t.task.id, { sessionId: 's-other' }).code, 'trigger_not_found', 'another session cannot cancel it');
+    assert.equal(h.manager.listForSession('s-owner').length, 1, 'still pending');
+    assert.equal(h.manager.cancel(t.task.id, { sessionId: 's-owner' }).ok, true);
+  } finally { h.cleanup(); }
+});
+
+// ── full application restart controller + helper script ────────────────────
+
+const restartLib = await import('../lib/restart.js');
+
+await check('restart controller refuses a second request while scheduled, never exits during tests', async () => {
+  const { createRestartController } = await import('../index.js');
+  const launched = [];
+  // Use fake timers via global? createRestartController uses global setTimeout but unrefs it;
+  // we only test the immediate state transition synchronously here, then cancelPending.
+  const ctrl = createRestartController({
+    execPath: 'C:\\app\\DeepSeek Harness.exe',
+    argv: ['C:\\app\\DeepSeek Harness.exe', 'C:\\app\\dsh-desktop-host\\lib\\index.js'],
+    env: { ELECTRON_RUN_AS_NODE: '1' },
+    logger: { info() {}, warn() {}, error() {} },
+    launch: (action) => { launched.push(action); return { helperPid: 1 }; },
+  });
+  const first = ctrl.request();
+  assert.equal(first.ok, true);
+  assert.equal(first.mode, 'desktop', 'detected desktop launch');
+  assert.equal(ctrl.status().status, 'scheduled');
+  const second = ctrl.request();
+  assert.equal(second.ok, false, 'second click refused');
+  assert.equal(second.code, 'restart_in_progress');
+  ctrl.cancelPending();
+  assert.equal(launched.length, 0, 'cancelling before flush prevents helper spawn');
+});
+
+await check('restart controller detects standalone web launches', async () => {
+  const { createRestartController } = await import('../index.js');
+  const ctrl = createRestartController({
+    execPath: 'C:\\Program Files\\nodejs\\node.exe',
+    argv: ['C:\\Program Files\\nodejs\\node.exe', 'D:\\cli\\dsh.js', 'web'],
+    env: {},
+    logger: { info() {}, warn() {}, error() {} },
+    launch: () => ({}),
+  });
+  const r = ctrl.request();
+  assert.equal(r.mode, 'web');
+  ctrl.cancelPending();
+});
+
+await check('windows relaunch helper script kills the old pids and starts the executable once', async () => {
+  const script = restartLib.buildWindowsHelperScript({
+    targets: [1111, 2222],
+    launchExe: 'C:\\Program Files\\DeepSeek Harness\\DeepSeek Harness.exe',
+    launchArgs: [],
+  });
+  assert.ok(script.includes('Stop-Process -Id 1111 -Force'), 'stops pid 1111');
+  assert.ok(script.includes('Stop-Process -Id 2222 -Force'), 'stops pid 2222');
+  assert.ok(script.includes("DeepSeek Harness.exe"), 'names the app executable');
+  assert.ok(script.includes('Start-Process -FilePath $exe'), 'starts via Start-Process');
+  assert.ok(!script.includes('argsList = @()'), 'omits empty args array');
+  const withArgs = restartLib.buildWindowsHelperScript({ targets: [1], launchExe: 'C:\\node.exe', launchArgs: ['a.js', 'web', 'two words'] });
+  assert.ok(withArgs.includes("'a.js'") && withArgs.includes("'two words'"), 'quotes multi-word args');
+  assert.equal(restartLib.detectDesktopLaunch({ execPath: 'C:\\node.exe', argv: ['C:\\node.exe', 'dsh-desktop-host\\lib\\index.js'] }).kind, 'desktop');
 });
 
 // ── report ──────────────────────────────────────────────────────────────────

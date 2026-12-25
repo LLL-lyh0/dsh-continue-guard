@@ -61,6 +61,9 @@ import { loadHarnessModule } from './lib/harness.js';
 import { createEngine } from './lib/autocommit/engine.js';
 import { modelCatalog, summarizeCommit } from './lib/autocommit/llm.js';
 import { findWorkspaceForSession, readWorkspaces, workspaceKey } from './lib/autocommit/workspaces.js';
+// Session-bound automatic triggers (timer / turn end). Builtins only, same rule.
+import { TriggerManager, taskLabel, MAX_AFTER_SECONDS } from './lib/triggers.js';
+import { detectDesktopLaunch, restartDesktopApp } from './lib/restart.js';
 
 const NS = 'dsh-continue-guard';
 const ROUTE_BASE = '/api/dsh-continue-guard';
@@ -192,6 +195,8 @@ export const DEFAULTS = Object.freeze({
    * 0 disables the watchdog read.
    */
   startupToolWatchdogMs: 10000,
+  /** Show the full-restart button in the composer dock (opt-in; desktop app now exposes Restart in the native 应用 menu). */
+  restartEnabled: false,
 });
 
 /** Non-empty string, else the default. */
@@ -253,6 +258,7 @@ export function normalizeConfig(raw) {
     startupReadyTimeoutMs: num(value.startupReadyTimeoutMs, DEFAULTS.startupReadyTimeoutMs, 0, 300000),
     startupReadyPollMs: num(value.startupReadyPollMs, DEFAULTS.startupReadyPollMs, 50, 5000),
     startupToolWatchdogMs: num(value.startupToolWatchdogMs, DEFAULTS.startupToolWatchdogMs, 0, 120000),
+    restartEnabled: flag(value.restartEnabled, DEFAULTS.restartEnabled),
   };
 }
 
@@ -298,6 +304,7 @@ export const Config = {
     startupReadyTimeoutMs: { type: 'number', default: DEFAULTS.startupReadyTimeoutMs, description: '等预注册表就绪的上限（毫秒，默认 30000）；超时也照常唤醒，不等死人。' },
     startupReadyPollMs: { type: 'number', default: DEFAULTS.startupReadyPollMs, description: '等预设注册表时的轮询间隔（毫秒，默认 500）。' },
     startupToolWatchdogMs: { type: 'number', default: DEFAULTS.startupToolWatchdogMs, description: '唤醒后多久回读该会话日志核对工具数（毫秒，默认 10000；0 关闭）。工具数 ≤2 时记一条告警。' },
+    restartEnabled: { type: 'boolean', default: DEFAULTS.restartEnabled, description: '在输入栏下方显示「重启」按钮（可选；桌面端默认改用左上角「应用」菜单里的「重启」）。' },
   },
 };
 
@@ -1062,6 +1069,23 @@ export function readSessionLogTail(file, options = {}) {
   }
 }
 
+/**
+ * Read only the FIRST frame of one session log (its creation header, which
+ * carries `agentPreset`). Node's zstdDecompressSync stops after the first
+ * concatenated frame, so a multi-megabyte log costs no more than its header
+ * frame. Never throws: recovery must not break boot.
+ */
+export function readSessionLogHead(file) {
+  try {
+    const buf = readFileSync(file);
+    const at = buf.indexOf(ZSTD_MAGIC);
+    if (at === -1) return '';
+    return zstdDecompressSync(buf.subarray(at)).toString('utf8');
+  } catch {
+    return '';
+  }
+}
+
 /** Parse JSONL defensively: a bad line is skipped, never fatal. */
 export function parseLogLines(text) {
   const events = [];
@@ -1137,6 +1161,40 @@ export function listRecentSessionLogs(home, options = {}) {
     }
   }
   return found.sort((a, b) => b.mtimeMs - a.mtimeMs);
+}
+
+/**
+ * The agent preset one interrupted session was last running under.
+ *
+ * The startup scan decides how to wake a session before the host's preset
+ * registry has necessarily finished eager-loading every preset row. It must not
+ * wake a session while its OWN preset is still absent, or still marked broken:
+ * the resumed agent binds to that generation and loses its whole preset tool
+ * layer (subagent/read/sh …) when the generation is later replaced. The
+ * session's log names that preset in `session.agentPreset`; later
+ * `agent-preset/selected` events override it. Returns undefined when the log
+ * names none, in which case only the old "registry is non-empty" gate applies.
+ *
+ * Pure and defensive: recovery must never break boot. Never throws.
+ */
+export function presetOfSession(events, entry) {
+  let preset;
+  try {
+    for (const event of Array.isArray(events) ? events : []) {
+      if (event === null || typeof event !== 'object') continue;
+      if (event.type === 'session' && typeof event.agentPreset === 'string' && event.agentPreset.trim() !== '') {
+        preset = event.agentPreset.trim();
+      }
+      if (event.type === 'agent-preset/selected' && typeof event.data?.agentPreset === 'string' && event.data.agentPreset.trim() !== '') {
+        preset = event.data.agentPreset.trim();
+      }
+    }
+  } catch {
+    /* malformed event: fall through to the entry hint */
+  }
+  if (preset !== undefined) return preset;
+  if (typeof entry?.agentPreset === 'string' && entry.agentPreset.trim() !== '') return entry.agentPreset.trim();
+  return undefined;
 }
 
 /**
@@ -1257,8 +1315,25 @@ export async function recoverInterruptedSessions(deps = {}) {
   const limit = Math.max(0, Number(config.startupResumeLimit) || 0);
   const logs = listLogs(home, { withinMs: config.startupResumeWithinMs, now: now() });
   summary.scanned = logs.length;
+  /**
+   * ⚠️ No early `break` on the slot count any more.
+   *
+   * This loop used to stop at `summary.resumed >= limit`, and the episode was
+   * only seeded AFTER that point. With this machine's `startupResumeLimit: 1`
+   * (a deliberate 2026-12-05 concurrency brake) that meant every boot classified
+   * exactly one session: the rest were never even read, never got an episode, and
+   * `sweep()` — which only walks `this.sessions` — could never rediscover them.
+   * They stayed dead until a person opened them by hand. That is precisely the
+   * reported "only some sessions continue after a restart".
+   *
+   * The slot count still exists, but it now bounds WAKES, not CLASSIFICATION:
+   * every interrupted session is seeded (so it is never stranded), at most
+   * `limit` are woken immediately, and the remainder are handed to the scheduler
+   * as a deferred queue that `sweep()` pumps one at a time. Coverage becomes
+   * "all", while concurrency stays at one wake per sweep beat — the brake the
+   * old knob was really trying to buy, without throwing the other sessions away.
+   */
   for (const entry of logs) {
-    if (summary.resumed >= limit) break;
     const agent = resolveAgent(entry.sessionId);
     // Someone is already driving this session — the GUI may have reopened it
     // first, and racing that would start a second turn in the same log.
@@ -1276,17 +1351,14 @@ export async function recoverInterruptedSessions(deps = {}) {
     /**
      * Only a recovery the POLICY would actually attempt may consume a slot.
      *
-     * `resumed` used to count every verdict, and the loop breaks on
-     * `resumed >= startupResumeLimit`. Measured on this machine: the three
-     * newest verdicts were all `error` (a harness bug and a model-switch
-     * compaction failure), policy refuses those with the default
-     * `autoResumeOnError: false`, so they burned all three slots and the scan
-     * stopped before reaching the sessions that would have resumed. Whether a
-     * crashed session continued therefore depended on how many
-     * un-resumable-looking logs happened to be newer than it.
+     * Measured on this machine: the three newest verdicts were all `error` (a
+     * harness bug and a model-switch compaction failure), and policy refuses those
+     * with the default `autoResumeOnError: false`. Whether a crashed session
+     * continued therefore depended on how many un-resumable-looking logs happened
+     * to be newer than it. A refused verdict is still seeded (so its pill shows),
+     * but it never counts against the wake budget.
      */
     const counted = typeof core.reasonAllowed === 'function' ? core.reasonAllowed(verdict.reason) === true : true;
-    if (counted) summary.resumed += 1;
     /**
      * One record per recovered episode, carrying what actually happened next.
      *
@@ -1301,6 +1373,11 @@ export async function recoverInterruptedSessions(deps = {}) {
     // Seed the episode BEFORE waking: the delay, budget, probe and gap rules are
     // already implemented there, so recovery reuses them instead of inventing a
     // second, subtly different send path.
+    // Queue FIRST, then seed: seeding runs `evaluate`, which finds no agent and
+    // calls `revive`, and `revive` refuses anything already waiting in the queue.
+    // Registering the intent before the side effect is what keeps a boot from
+    // waking every interrupted session at once.
+    if (typeof core.deferStartupWake === 'function') core.deferStartupWake(entry.sessionId);
     core.observeInterrupt(entry.sessionId, verdict.reason, {
       recovered: true,
       fromLog: entry.project,
@@ -1324,6 +1401,20 @@ export async function recoverInterruptedSessions(deps = {}) {
       item.error = 'no-wake';
       continue;
     }
+    // Slot budget for IMMEDIATE wakes. Everything past it keeps its episode and
+    // is pumped later by `sweep()` (one per beat), so a boot never opens more
+    // agents at once than this machine can carry — but nothing is dropped.
+    if (summary.resumed >= limit) {
+      summary.deferred = (summary.deferred ?? 0) + 1;
+      item.error = 'deferred';
+      if (log !== undefined && config.verbose === true) {
+        log.info(`${NS}: 启动恢复 ${entry.sessionId} 已种下，排到后台逐个唤醒（超出本次立即唤醒上限 ${limit}）`);
+      }
+      continue;
+    }
+    summary.resumed += 1;
+    // This one is woken NOW, so take it back out of the staggered queue.
+    if (typeof core.cancelStartupWake === 'function') core.cancelStartupWake(entry.sessionId);
     if (typeof isReady === 'function') {
       // Never let the gate itself abort a recovery that was already classified.
       try { await isReady(entry); } catch { /* fail-open */ }
@@ -1384,7 +1475,34 @@ export class LoopResumeScheduler {
      */
     this.wake = options.wake;
     this.sessions = new Map();
-    this.pending = new Set();
+    /**
+     * session id → the Promise of the send currently in flight for it.
+     *
+     * A Map rather than a Set because a MANUAL click that arrives while an
+     * automatic send is in flight waits for it instead of being discarded (see
+     * `deliverResume`): the click needs something to await. An automatic second
+     * attempt still treats presence as "do not double send".
+     */
+    this.pending = new Map();
+    /**
+     * Sessions the boot scan seeded but did NOT wake, because the immediate-wake
+     * slot budget was already spent.
+     *
+     * They are not lost: each holds a live episode, and `sweep()` promotes one of
+     * them per beat. That is what lets `startupResumeLimit` be a CONCURRENCY brake
+     * (never open more agents at once than the machine can carry) instead of a
+     * COVERAGE cap (silently abandon every session past the first N).
+     */
+    this.startupQueue = [];
+    /**
+     * Whether the boot scan's preset-registry gate is still closed.
+     *
+     * Defaults OPEN: a bare scheduler (tests, a host with no boot scan) must be
+     * able to reopen sessions. The startup scan closes it synchronously before it
+     * awaits anything, and opens it again in `finally`, so the only window in which
+     * it is closed is exactly the window in which the profile is still mounting.
+     */
+    this.startupGateClosed = false;
     this.disposed = false;
     this.networkDown = false;
     this.lastProbe = null;
@@ -1861,6 +1979,29 @@ export class LoopResumeScheduler {
     if (typeof wake !== 'function') return;
     const state = this.state(sessionId);
     if (!state.stopped || state.reviving) return;
+    // ── the readiness gate has to hold for EVERY wake path, not just the scan's ──
+    // The boot scan awaits `isReady` before calling `wake`, but seeding an episode
+    // runs `evaluate`, which finds no agent and calls `revive` — and that call used
+    // to bypass the gate entirely, reopening the session while the profile's preset
+    // rows were still mounting. The agent then carried an empty tool layer forever.
+    // The scan's `await isReady(...)` was therefore gating nothing that mattered:
+    // the very session it classified had already been woken by its own seeding.
+    //
+    // So the gate lives here, at the one choke point every reopen goes through.
+    // While it is closed the attempt is dropped (not counted, `wakeTries` untouched)
+    // and the deferred queue / sweep retries it once the scan opens the gate.
+    if (this.startupGateClosed) {
+      if (why !== 'startup-queue') this.deferStartupWake(sessionId);
+      return;
+    }
+    // A session waiting for its turn in the staggered boot queue must not be
+    // reopened by an incidental edge (its own seeding, an idle status, a stray
+    // evaluate): the queue exists to wake one per beat, and any other path
+    // reopening it here would collapse that back into the boot burst. Only the
+    // queue pump (`why === 'startup-queue'`) may take it.
+    if (why !== 'startup-queue' && this.startupQueue.includes(String(sessionId))) {
+      return;
+    }
     if (state.wakeTries >= WAKE_ATTEMPTS) return;
     if (this.now() < state.wakeAt) return;
     state.reviving = true;
@@ -1877,6 +2018,11 @@ export class LoopResumeScheduler {
       .catch((error) => {
         state.wakeError = { at: this.now(), message: String(error?.message ?? error) };
         this.log.warn(`${NS}: ${sessionId} 重新打开会话失败（${state.wakeError.message}），稍后重试`);
+        // A failed reopen that came OUT of the queue must go back in, or the
+        // retry budget `wakeAt` set above would never be consulted: the queue pump
+        // is the only path that wakes a session with no agent once the scan has
+        // finished. Re-queueing keeps the spaced retry (2s → 60s) alive.
+        if (state.stopped && state.wakeTries < WAKE_ATTEMPTS) this.deferStartupWake(sessionId);
       })
       .then(() => {
         state.reviving = false;
@@ -1931,6 +2077,65 @@ export class LoopResumeScheduler {
   }
 
   /**
+   * Queue a seeded-but-not-yet-woken startup session.
+   *
+   * Called by the boot scan for every interrupted session past the immediate-wake
+   * budget. The episode already exists (the scan seeds before this), so the only
+   * thing missing is an agent to drive it — exactly what `revive` does. Promoting
+   * one per sweep keeps the boot burst at one new agent at a time.
+   */
+  deferStartupWake(sessionId) {
+    if (this.disposed) return;
+    const id = String(sessionId);
+    if (this.startupQueue.includes(id)) return;
+    this.startupQueue.push(id);
+  }
+
+  /** Drop a session from the staggered queue (it is being woken right now). */
+  cancelStartupWake(sessionId) {
+    const id = String(sessionId);
+    const at = this.startupQueue.indexOf(id);
+    if (at !== -1) this.startupQueue.splice(at, 1);
+  }
+
+  /**
+   * Wake at most ONE deferred startup session.
+   *
+   * Bounded to one per sweep beat on purpose: the 2026-12-05 incident was eight
+   * agents starting together (92% of a core, 6 GB read in 11 minutes). A queue
+   * pumped one at a time gives every interrupted session its turn without ever
+   * reproducing that burst.
+   */
+  pumpStartupQueue() {
+    if (this.disposed) return 0;
+    // Examine each queued session at most once per beat: a session still inside
+    // its reopen backoff is moved to the tail, and re-examining it in the same
+    // beat would spin. `pending` bounds the walk to the entries present now.
+    let budget = this.startupQueue.length;
+    while (budget > 0 && this.startupQueue.length > 0) {
+      budget -= 1;
+      const sessionId = this.startupQueue.shift();
+      const state = this.sessions.get(sessionId);
+      // Drop entries whose episode ended or was never seeded: nothing to resume.
+      if (state === undefined || !state.stopped) continue;
+      if (!this.reasonAllowed(state.reason)) continue;
+      if (state.attempts >= this.config.maxAutoResumes) continue;
+      // Respect the retry hold: a session whose last reopen failed waits out
+      // `retryBackoff` (2s → 60s). Move it to the tail and try the next one, so a
+      // single backing-off session cannot stall the whole queue.
+      if (this.now() < state.wakeAt) {
+        this.startupQueue.push(sessionId);
+        continue;
+      }
+      // Already driven by a live agent — the scan lost that race, not our work.
+      if (this.resolveAgent(sessionId) != null) continue;
+      this.revive(sessionId, 'startup-queue');
+      return 1;
+    }
+    return 0;
+  }
+
+  /**
    * Periodic re-examination of every open episode — the retry edge for a failed
    * probe, driven by a host timer. Returns how many episodes it looked at, so a
    * test can assert the sweep really ran (a silent no-op sweep is exactly the
@@ -1938,6 +2143,8 @@ export class LoopResumeScheduler {
    */
   sweep() {
     if (this.disposed) return 0;
+    // Promote one deferred startup wake per beat before re-examining the rest.
+    this.pumpStartupQueue();
     let examined = 0;
     for (const sessionId of [...this.sessions.keys()]) {
       const state = this.sessions.get(sessionId);
@@ -1953,7 +2160,14 @@ export class LoopResumeScheduler {
       // for, so this sweep is the only timer that can reopen it (`evaluate` calls
       // `revive`). It is excluded from `examined` because that count exists to
       // catch a sweep which silently skipped work; reopening is separate work.
+      //
+      // Sessions still waiting in `startupQueue` are excluded as well: the single
+      // `pumpStartupQueue()` above already spent this beat's wake on one of them,
+      // and letting `evaluate` reopen the rest here would turn the staggered boot
+      // into exactly the burst the queue exists to prevent. They are not lost —
+      // the next beat promotes the next one.
       if (this.resolveAgent(sessionId) == null) {
+        if (this.startupQueue.includes(sessionId)) continue;
         this.evaluate(sessionId, 'sweep');
         continue;
       }
@@ -1984,9 +2198,30 @@ export class LoopResumeScheduler {
     return false;
   }
 
+  /**
+   * How long a successful measurement stays usable as send-time evidence.
+   *
+   * ⚠️ This used to be a bare 15000ms, and that constant was silently coupled to
+   * a 10 s heartbeat. Raising `netCheckIntervalMs` (this machine runs 30 s after
+   * the 2026-12-05 concurrency triage) put the monitor's two samples further
+   * apart than the window: for roughly half of every cycle `lastProbeFresh()` was
+   * false, so `evaluate` diverted to `runProbe` instead of arming and
+   * `deliverResume` answered `offline` — an already-scheduled send was cancelled
+   * by a probe that had simply gone stale. That is the "sometimes it does not
+   * fire" half of the report.
+   *
+   * The window must therefore outlive one heartbeat plus slack for a slow probe.
+   * The floor keeps the original strictness on a fast heartbeat (a stale
+   * measurement must not authorise a send), and the heartbeat term keeps the
+   * window meaningful on a slow one.
+   */
+  probeFreshMs() {
+    return Math.max(15000, this.config.netCheckIntervalMs + 5000);
+  }
+
   lastProbeFresh() {
     const probe = this.lastProbe;
-    return probe !== null && probe !== undefined && probe.ok === true && this.now() - probe.at < 15000;
+    return probe !== null && probe !== undefined && probe.ok === true && this.now() - probe.at < this.probeFreshMs();
   }
 
   async runProbe(sessionId) {
@@ -2048,9 +2283,26 @@ export class LoopResumeScheduler {
     // A manual click with no episode on record is legitimate: it sends the bare
     // word. An *automatic* send with no episode has nothing to resume.
     if (!state.stopped && trigger !== 'manual') return { ok: false, status: 'not-stopped', sessionId };
-    // The armed timer and a manual click can collide on the same session; the
-    // in-flight marker makes the second one a no-op instead of a double send.
-    if (this.pending.has(sessionId)) return { ok: false, status: 'in-flight', sessionId };
+    // The armed timer and a manual click can collide on the same session. An
+    // AUTOMATIC second attempt is a double send and must be dropped; a MANUAL
+    // click is a person asking, so it waits for the in-flight send to settle and
+    // then goes out. Silently answering `in-flight` to a click is exactly the
+    // "I pressed 继续 and nothing happened" report.
+    if (this.pending.has(sessionId)) {
+      const owner = this.pending.get(sessionId);
+      // An automatic second attempt is always a double send. Two MANUAL clicks in
+      // the same tick are a double click, not two requests, so they stay mutually
+      // exclusive too. The one case that must NOT be dropped is a person clicking
+      // while an AUTOMATIC send is in flight: that click waits for it and then
+      // goes out, because answering `in-flight` to a press is the "I pressed 继续
+      // and nothing happened" report.
+      if (trigger !== 'manual' || owner?.trigger === 'manual') {
+        return { ok: false, status: 'in-flight', sessionId };
+      }
+      if (owner !== undefined && typeof owner.promise?.then === 'function') {
+        try { await owner.promise; } catch { /* the first send reported its own failure */ }
+      }
+    }
     const agent = this.resolveAgent(sessionId);
     if (agent === undefined || agent === null) {
       state.lastError = { at: this.now(), message: '这个会话当前没有运行的 Agent，正在尝试重新打开' };
@@ -2085,7 +2337,11 @@ export class LoopResumeScheduler {
     if (counted) state.attempts += 1;
     state.lastResumeAt = this.now();
     const text = composeResumeText(state.reason, config.text);
-    this.pending.add(sessionId);
+    // Register the in-flight entry so a manual click that lands during this send
+    // can tell WHO is sending and await it (see the collision gate above).
+    let settleInFlight;
+    const inFlightPromise = new Promise((resolve) => { settleInFlight = resolve; });
+    this.pending.set(sessionId, { trigger, promise: inFlightPromise });
     try {
       await this.deliver(agent, text, { auto: counted, attempt: state.attempts });
     } catch (error) {
@@ -2095,6 +2351,7 @@ export class LoopResumeScheduler {
       return { ok: false, status: 'send-failed', sessionId, error: state.lastError.message };
     } finally {
       this.pending.delete(sessionId);
+      if (typeof settleInFlight === 'function') settleInFlight();
     }
     // Stamped only on a successful send, so `observeInterrupt` can tell "the resume
     // we just sent died" from "this session had an older failure".
@@ -2314,6 +2571,231 @@ async function buildResumeMessage(text) {
   return { ...input, role: 'user', id: randomUUID() };
 }
 
+// ── model-facing trigger tools ──────────────────────────────────────────────
+
+/** Render a plain JSON value as one tool text block. */
+function triggerRender(_args, value) {
+  return [{ type: 'text', text: JSON.stringify(value) }];
+}
+
+/** Render a terminal outcome line for one delivered/failed trigger row. */
+function describeWhen(ms, now) {
+  const delta = Math.round((ms - now) / 1000);
+  const when = new Date(ms).toLocaleString('zh-CN', { hour12: false });
+  return delta >= 0 ? `${when}（约 ${delta} 秒后）` : when;
+}
+
+/**
+ * Build the three model-facing trigger tools over a TriggerManager.
+ *
+ * Every create/cancel/list call is scoped to the CALLING agent's own session:
+ * the session id is read from `exec.agent.session.id`, never from an argument.
+ * Errors are returned as `{ ok: false, code, error }` so the model can read what
+ * went wrong instead of receiving a thrown exception.
+ *
+ * @param {TriggerManager} manager
+ * @param {{ now?: () => number }} options
+ */
+export function buildTriggerTools(manager, options = {}) {
+  const now = options.now ?? (() => manager.now());
+  const output = { schema: { type: 'object', additionalProperties: true }, render: triggerRender };
+
+  const createTool = {
+    name: 'continue_trigger_create',
+    description: 'Create a session-bound automatic trigger for THIS session. When the condition is met the stored prompt is sent back into this same session as a plugin-authored follow-up. Two kinds: "timer" fires once at a set time (give afterSeconds, or at as an ISO-8601 datetime with offset); "turn_end" fires once right after your next normally completed reply in this session. The user sees and can cancel pending triggers in Settings → 自动触发.',
+    parameters: {
+      type: 'object',
+      properties: {
+        kind: { type: 'string', enum: ['timer', 'turn_end'], description: 'Trigger kind: "timer" or "turn_end".' },
+        prompt: { type: 'string', description: 'Instruction delivered to this session when the trigger fires. Required, non-empty.' },
+        label: { type: 'string', description: 'Optional short label shown in the management panel.' },
+        afterSeconds: { type: 'number', description: 'For kind "timer": seconds from now until the trigger fires (1 to ' + MAX_AFTER_SECONDS + '). Use instead of at.' },
+        at: { type: 'string', description: 'For kind "timer": wall-clock time to fire, ISO-8601 with offset, e.g. 2026-12-22T22:30:00+08:00. Must be in the future. Use instead of afterSeconds.' },
+      },
+      required: ['kind', 'prompt'],
+      additionalProperties: false,
+    },
+    output,
+    isConcurrencySafe: () => false,
+    async execute(args, exec) {
+      const sessionId = sessionIdOf(exec?.agent?.session);
+      if (sessionId === undefined) return { ok: false, code: 'no_session', error: 'this trigger tool can only be called by a live session agent' };
+      const kind = args?.kind;
+      const prompt = typeof args?.prompt === 'string' ? args.prompt.trim() : '';
+      if (prompt === '') return { ok: false, code: 'invalid_prompt', error: 'prompt must not be empty' };
+      let dueAt;
+      if (kind === 'timer') {
+        const hasAfter = typeof args?.afterSeconds === 'number' && Number.isFinite(args.afterSeconds);
+        const hasAt = typeof args?.at === 'string' && args.at.trim() !== '';
+        if (hasAfter === hasAt) return { ok: false, code: 'invalid_time', error: 'for kind "timer" give exactly one of afterSeconds or at' };
+        if (hasAfter) {
+          if (args.afterSeconds < 1 || args.afterSeconds > MAX_AFTER_SECONDS) {
+            return { ok: false, code: 'invalid_time', error: `afterSeconds must be between 1 and ${MAX_AFTER_SECONDS}` };
+          }
+          dueAt = now() + Math.round(args.afterSeconds * 1000);
+        } else {
+          const parsed = Date.parse(args.at);
+          if (!Number.isFinite(parsed)) return { ok: false, code: 'invalid_time', error: 'at is not a valid ISO-8601 datetime' };
+          if (parsed <= now()) return { ok: false, code: 'invalid_time', error: 'at must be in the future' };
+          if (parsed > now() + MAX_AFTER_SECONDS * 1000) return { ok: false, code: 'invalid_time', error: 'at is too far in the future' };
+          dueAt = parsed;
+        }
+      } else if (kind !== 'turn_end') {
+        return { ok: false, code: 'invalid_trigger', error: 'kind must be "timer" or "turn_end"' };
+      }
+      const result = manager.create({
+        sessionId, kind, prompt,
+        label: typeof args?.label === 'string' ? args.label : '',
+        dueAt,
+        createdBy: 'tool',
+      });
+      if (result.ok !== true) return { ok: false, code: result.code ?? 'create_failed', error: result.error ?? 'could not create trigger' };
+      const task = result.task;
+      return {
+        ok: true,
+        trigger: { id: task.id, kind: task.kind, label: taskLabel(task), prompt: task.prompt, ...(kind === 'timer' ? { dueAt: task.dueAt, dueAtLocal: describeWhen(task.dueAt, now()) } : {}) },
+        note: kind === 'timer' ? 'Timer armed. It fires once at the due time.' : 'Armed. It fires once right after this reply completes.',
+      };
+    },
+    presentCall: (args) => ({ card: 'generic', kind: 'other', title: args?.kind === 'timer' ? '创建定时触发' : '创建回合结束触发', rawInput: typeof args?.prompt === 'string' ? args.prompt.slice(0, 120) : '' }),
+  };
+
+  const cancelTool = {
+    name: 'continue_trigger_cancel',
+    description: 'Cancel a pending automatic trigger created for THIS session. Pass its id from continue_trigger_create or continue_trigger_list. Only triggers bound to the calling session can be cancelled.',
+    parameters: {
+      type: 'object',
+      properties: {
+        id: { type: 'string', description: 'Id of the pending trigger to cancel.' },
+      },
+      required: ['id'],
+      additionalProperties: false,
+    },
+    output,
+    isConcurrencySafe: () => false,
+    async execute(args, exec) {
+      const sessionId = sessionIdOf(exec?.agent?.session);
+      if (sessionId === undefined) return { ok: false, code: 'no_session', error: 'this trigger tool can only be called by a live session agent' };
+      const id = typeof args?.id === 'string' ? args.id.trim() : '';
+      if (id === '') return { ok: false, code: 'invalid_id', error: 'id is required' };
+      const result = manager.cancel(id, { sessionId });
+      if (result.ok !== true) return { ok: false, code: result.code ?? 'cancel_failed', error: result.error ?? 'could not cancel trigger' };
+      return { ok: true, cancelled: { id: result.task.id, kind: result.task.kind, label: taskLabel(result.task) }, note: 'Trigger cancelled; it will not fire.' };
+    },
+    presentCall: (args) => ({ card: 'generic', kind: 'other', title: '取消自动触发', rawInput: typeof args?.id === 'string' ? args.id : '' }),
+  };
+
+  const listTool = {
+    name: 'continue_trigger_list',
+    description: 'List the pending automatic triggers bound to THIS session, including their ids, kinds, due times (for timers) and prompts. Use it before cancelling to confirm what is armed.',
+    parameters: { type: 'object', properties: {}, additionalProperties: false },
+    output,
+    isConcurrencySafe: () => true,
+    async execute(_args, exec) {
+      const sessionId = sessionIdOf(exec?.agent?.session);
+      if (sessionId === undefined) return { ok: false, code: 'no_session', error: 'this trigger tool can only be called by a live session agent' };
+      const tasks = manager.listForSession(sessionId);
+      return {
+        ok: true,
+        triggers: tasks.map((task) => ({
+          id: task.id, kind: task.kind, label: taskLabel(task), prompt: task.prompt,
+          ...(task.kind === 'timer' ? { dueAt: task.dueAt, dueAtLocal: describeWhen(task.dueAt, now()) } : {}),
+          ...(task.notBefore > now() ? { retryingAfter: task.notBefore, lastError: task.lastError } : {}),
+        })),
+      };
+    },
+    presentCall: () => ({ card: 'generic', kind: 'read', title: '查看自动触发' }),
+  };
+
+  return [createTool, cancelTool, listTool];
+}
+
+/** Register the trigger tools on a tools-bearing scope. */
+function registerTriggerTools(scope, manager, options) {
+  const tools = buildTriggerTools(manager, options);
+  for (const tool of tools) {
+    try {
+      scope.effect(() => scope.tools.register(tool), `${NS}: ${tool.name} tool`);
+    } catch (error) {
+      scope.logger?.warn?.(`${NS}: 注册 ${tool.name} 失败：${error?.message ?? error}`);
+    }
+  }
+}
+
+// ── full application restart ────────────────────────────────────────────────
+
+/**
+ * Delay between the HTTP response and the process exiting so the browser can
+ * finish painting the "restarting…" state instead of a connection reset.
+ */
+const RESTART_RESPONSE_FLUSH_MS = 400;
+
+/**
+ * Restart controller for the GUI button.
+ *
+ * Two modes, chosen once by what this process actually is:
+ *  - desktop: this host is the Electron desktop host child. It spawns a detached
+ *    relaunch helper that waits for the current app (main + host) to exit, then
+ *    starts the same executable again, and then terminates this process cleanly.
+ *    Terminating the host child tears down its IPC to main, and the detached
+ *    helper makes sure the app is up again even if Electron's own host-failure
+ *    handling only shows a recovery dialog. Best-effort exit confirmation from
+ *    main is attempted first when Electron offers it via ctx hooks.
+ *  - web: this host IS the `dsh web` process (no Electron parent). A relaunch
+ *    helper spawns `process.execPath` with the original argv after it exits.
+ *
+ * The helpers are detached with an unref'd stdio so the browser's next launch
+ * happens even though every DSH process dies in between. All exit paths run after
+ * the HTTP response has been sent.
+ */
+export function createRestartController(options = {}) {
+  const now = options.now ?? Date.now;
+  const log = options.logger ?? { info() {}, warn() {}, error() {} };
+  const timers = new Set();
+  let state = { status: 'idle', requestedAt: null, detail: null, mode: null };
+  const execPath = options.execPath ?? process.execPath;
+  const argv = options.argv ?? process.argv;
+  const env = options.env ?? process.env;
+  const launch = options.launch ?? ((action) => restartDesktopApp(action));
+
+  const later = (ms, fn) => {
+    const handle = setTimeout(() => { timers.delete(handle); try { fn(); } catch (error) { log.error?.(`${NS}: restart step failed: ${error?.message ?? error}`); } }, ms);
+    try { handle.unref?.(); } catch { /* unref not available */ }
+    timers.add(handle);
+  };
+
+  return {
+    status: () => ({ ...state, now: now() }),
+    cancelPending: () => { for (const handle of timers) clearTimeout(handle); timers.clear(); },
+    request() {
+      if (state.status === 'scheduled' || state.status === 'restarting') {
+        return { ok: false, code: 'restart_in_progress', error: 'restart already in progress', status: state.status };
+      }
+      const mode = detectDesktopLaunch({ execPath, argv, env });
+      state = { status: 'scheduled', requestedAt: now(), detail: null, mode: mode.kind };
+      // Respond first, then spawn helper + exit on later ticks.
+      later(RESTART_RESPONSE_FLUSH_MS, () => {
+        try {
+          launch({ mode, execPath, argv, env, log, delayMs: 1500 });
+          state = { status: 'restarting', requestedAt: state.requestedAt, detail: 'helper spawned', mode: mode.kind };
+        } catch (error) {
+          state = { status: 'failed', requestedAt: state.requestedAt, detail: String(error?.message ?? error), mode: mode.kind };
+          log.error?.(`${NS}: 重启助手启动失败：${state.detail}`);
+          return;
+        }
+        later(600, () => {
+          // Graceful teardown through the harness first so persisted sessions flush;
+          // fall back to a direct exit after a short grace.
+          void Promise.resolve(options.shutdown ? options.shutdown() : null)
+            .catch(() => {})
+            .finally(() => { setTimeout(() => process.exit(0), 1200); });
+        });
+      });
+      return { ok: true, scheduled: true, mode: mode.kind, state: state.status };
+    },
+  };
+}
+
 // ── plugin entry ────────────────────────────────────────────────────────────
 
 export function apply(ctx, config) {
@@ -2358,6 +2840,50 @@ export function apply(ctx, config) {
    */
   const index = new AgentIndex();
   /**
+   * The live `agents` scope facade and the session-wake function installed by
+   * the deferred agents inject below. Trigger delivery needs both: messages go
+   * through agents.withoutInitiator(...).followup(...) and a dormant session is
+   * reopened through the same host path auto-resume uses.
+   */
+  let agentsScope = null;
+  let wakeSession = null;
+  /**
+   * Session-bound automatic triggers: one-shot timers and turn-end prompts,
+   * persisted under the plugin's storages directory. They share the agent
+   * index with the resume scheduler but never touch its retry budget; each
+   * trigger fires at most once and its delivery is attributed to this plugin.
+   */
+  const triggers = new TriggerManager({
+    env: process.env,
+    now: Date.now,
+    log: ctx.logger,
+    resolveAgent: (sessionId) => index.get(sessionId),
+    wake: async (sessionId) => {
+      if (wakeSession === null) throw new Error('这个 profile 没有循环驱动器，无法重新打开会话');
+      return wakeSession(sessionId);
+    },
+    buildMessage: (text) => buildResumeMessage(text),
+    deliver: (agent, message) => {
+      const send = () => { agent.followup(message); };
+      if (agentsScope !== null && typeof agentsScope.agents?.withoutInitiator === 'function') {
+        agentsScope.agents.withoutInitiator(send);
+      } else {
+        send();
+      }
+    },
+  });
+  ctx.effect(() => () => { triggers.dispose(); }, `${NS}: triggers teardown`);
+
+  /** Full application restart (desktop: Electron quit + relaunch helper; web: process exit). */
+  const restart = createRestartController({
+    env: process.env,
+    execPath: process.execPath,
+    argv: process.argv,
+    logger: ctx.logger,
+  });
+  ctx.effect(() => () => restart.cancelPending(), `${NS}: restart teardown`);
+
+  /**
    * The authoritative interruption record.
    *
    * Registered on the *plugin* context, not on the injected `agents` scope: the
@@ -2366,8 +2892,17 @@ export function apply(ctx, config) {
    * `agent/*` lifecycle events are dispatched on the injected scope.
    */
   ctx.effect(() => ctx.on('session/event', (session, event) => {
+    const sessionIdForTriggers = sessionIdOf(session);
+    if (sessionIdForTriggers !== undefined && event?.type === 'turn/end') {
+      // A trigger fires only after a NORMALLY COMPLETED model turn. Manual
+      // stops, errors, max-tokens cuts and disposed agents never satisfy it,
+      // the same classification the interruption detector uses.
+      const endKind = event?.data?.reason;
+      const completed = endKind?.kind === 'completed' || (endKind?.kind === undefined && event?.data?.ok === true);
+      if (completed) triggers.onTurnEnd(sessionIdForTriggers);
+    }
     if (core === null) return;
-    const id = sessionIdOf(session);
+    const id = sessionIdForTriggers;
     if (id === undefined) return;
     const type = event?.type;
     const seq = typeof event?.seq === 'number' ? event.seq : undefined;
@@ -2595,6 +3130,55 @@ export function apply(ctx, config) {
       if (repoRoot === '') return { ok: false, error: 'repoRoot required' };
       return autocommit.holdAction(repoRoot, action);
     },
+    // ── session-bound triggers (Continue Guard panel + tools) ──────────────
+    async triggers() {
+      return { ok: true, value: triggers.list() };
+    },
+    async triggersCreate(body) {
+      const now = triggers.now();
+      const sessionId = typeof body?.sessionId === 'string' ? body.sessionId.trim() : '';
+      if (sessionId === '') return { ok: false, code: 'invalid_session', error: 'sessionId is required' };
+      const kind = body?.kind === 'timer' || body?.kind === 'turn_end' ? body.kind : '';
+      if (kind === '') return { ok: false, code: 'invalid_trigger', error: 'kind must be "timer" or "turn_end"' };
+      const prompt = typeof body?.prompt === 'string' ? body.prompt.trim() : '';
+      if (prompt === '') return { ok: false, code: 'invalid_prompt', error: 'prompt must not be empty' };
+      let dueAt;
+      if (kind === 'timer') {
+        const direct = typeof body?.dueAt === 'number' && Number.isFinite(body.dueAt) ? body.dueAt : undefined;
+        const after = typeof body?.afterSeconds === 'number' && Number.isFinite(body.afterSeconds) ? body.afterSeconds : undefined;
+        if (direct !== undefined) dueAt = direct;
+        else if (after !== undefined) dueAt = now + Math.round(after * 1000);
+        else return { ok: false, code: 'invalid_time', error: 'a timer trigger needs dueAt (epoch ms) or afterSeconds' };
+        if (!(dueAt > now)) return { ok: false, code: 'invalid_time', error: 'timer dueAt must be in the future' };
+      }
+      const result = triggers.create({
+        sessionId, kind, prompt,
+        label: typeof body?.label === 'string' ? body.label : '',
+        dueAt,
+        createdBy: 'panel',
+      });
+      return result.ok === true ? { ok: true, value: result.task } : result;
+    },
+    async triggersCancel(body) {
+      const id = typeof body?.id === 'string' ? body.id.trim() : '';
+      if (id === '') return { ok: false, code: 'invalid_id', error: 'id is required' };
+      const result = triggers.cancel(id, {
+        ...(typeof body?.sessionId === 'string' && body.sessionId.trim() !== '' ? { sessionId: body.sessionId.trim() } : {}),
+      });
+      return result.ok === true ? { ok: true, value: result.task } : result;
+    },
+    // ── full application restart (desktop GUI button) ───────────────────────
+    async restartStatus() {
+      return { ok: true, value: { ...restart.status(), enabled: resolved.restartEnabled !== false } };
+    },
+    async restartApp(body) {
+      // Refuse a bare CSRF-style request: checkOrigin already ran in the
+      // dispatcher; require an explicit confirm token so a stray POST cannot
+      // close the user's session mid-task.
+      if (body?.confirm !== true) return { ok: false, code: 'confirm_required', error: 'restart requires confirm: true' };
+      const result = restart.request();
+      return result.ok === true ? { ok: true, value: result } : result;
+    },
     async handoff(body) {
       // Which workspace does this session belong to? The client needs the id to call
       // `uiWorkspace.startSession(workspaceId, { prompt })`, and the id only exists in
@@ -2702,6 +3286,42 @@ export function apply(ctx, config) {
   // deferred inject: the plugin still mounts and still serves its HTTP surface
   // there, and the pill reports that no agent is running rather than 404-ing.
   ctx.inject(['agents'], (scope) => {
+    /**
+     * Reopen a dormant session through the host's recovery path. Shared by
+     * startup recovery, auto-resume revival and trigger delivery so a session
+     * woken for a trigger gets the same preset tool layer as any other wake.
+     */
+    const wakeWithHostPath = async (sessionId) => {
+      const controller = typeof scope.get === 'function'
+        ? scope.get('sessionController')
+        : undefined;
+      if (controller !== undefined && controller !== null
+          && typeof controller.resolveAgent === 'function') {
+        const result = await controller.resolveAgent(sessionId);
+        if (result !== undefined && result !== null) {
+          if (result.error !== undefined) {
+            throw new Error(String(result.error?.message ?? result.error));
+          }
+          if (result.agent !== undefined) return result.agent;
+          throw new Error(`sessionController.resolveAgent(${sessionId}) returned neither agent nor error`);
+        }
+        throw new Error(`sessionController.resolveAgent(${sessionId}) returned nothing`);
+      }
+      // Minimal hosts / test doubles with no sessionController service: keep the
+      // old single-argument facade call (context-free — see the contract note above).
+      if (typeof scope.agents?.resume !== 'function') {
+        throw new Error('sessionController.resolveAgent 与 agents.resume 均不可用');
+      }
+      await scope.agents.resume({ resumeSessionId: sessionId });
+      return index.get(sessionId);
+    };
+    agentsScope = scope;
+    wakeSession = wakeWithHostPath;
+    scope.effect(() => () => {
+      if (agentsScope === scope) agentsScope = null;
+      if (wakeSession === wakeWithHostPath) wakeSession = null;
+    }, `${NS}: trigger wake scope`);
+
     const created = new LoopResumeScheduler({
       config: resolved,
       now: Date.now,
@@ -2741,10 +3361,7 @@ export function apply(ctx, config) {
        * back. It also repairs an orphan turn on the way (`interruptedTurnClosers`),
        * which is how a crash-killed turn gets closed.
        */
-      wake: async (sessionId) => {
-        if (typeof scope.agents?.resume !== 'function') throw new Error('agents.resume 不可用');
-        await scope.agents.resume({ resumeSessionId: sessionId });
-      },
+      wake: wakeWithHostPath,
     });
     core = created;
 
@@ -2822,6 +3439,11 @@ export function apply(ctx, config) {
      */
     scope.effect(() => {
       let cancelled = false;
+      // Close the gate SYNCHRONOUSLY, before the first await: the scan seeds
+      // episodes through `observeInterrupt`, which calls `evaluate` → `revive`
+      // immediately. Closing it inside the async body would leave a microtask-wide
+      // hole where that seeding wakes a session into a half-mounted profile.
+      created.startupGateClosed = true;
       void (async () => {
         const startedAt = Date.now();
         // Published BEFORE the scan finishes, so `/list` can tell "still scanning"
@@ -2859,18 +3481,58 @@ export function apply(ctx, config) {
              * An empty registry is exactly "the profile's preset rows are not
              * loaded yet", which is the condition that must not be woken into.
              */
-            isReady: async () => {
+            isReady: async (entry) => {
               // A context with no service lookup cannot expose a registry, so
               // there is nothing to wait for (minimal hosts, mount harnesses).
               if (typeof scope.get !== 'function') return true;
               const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, Math.max(0, ms)));
+              // Creation-time preset lives in the first frame (`session.agentPreset`);
+              // any later switch (`agent-preset/selected`) lives in the tail.
+              let expected;
+              try {
+                const head = parseLogLines(readSessionLogHead(entry?.file));
+                const tail = parseLogLines(readSessionLogTail(entry?.file, { minLines: 4 }));
+                expected = presetOfSession([...head, ...tail], entry);
+              } catch {
+                expected = undefined; // diagnostic read only: never block recovery on it
+              }
+              // 2026-12-17：除了注册表非空，还要看这次要恢复的会话自己选的 preset
+              // 是否已经挂上并可用。旧实现只等 rows.length > 0，可预设是按声明顺序
+              // 逐个 eager-load 的：注册表里 standard 一出现就放行，此时排在后面的
+              // work 可能还没注册，或者注册了但这一代 launch/生成还没就绪、随后被
+              // 卸载重建。被唤醒的 agent 绑定在这一代上，工具层随它一起没了——
+              // 日志里就是 work 会话的 subagent/read/sh 等被 tool-removal 后
+              // unknown tool。等目标 preset 出现在 list() 且没有 broken，才放行。
+              let lastSeen = null; // 诊断用：超时后打出来是哪一步没过
               const registryReady = async () => {
                 const registry = typeof scope.get === 'function' ? scope.get('agentPresets') : undefined;
-                if (registry === undefined || registry === null || typeof registry.list !== 'function') return false;
+                if (registry === undefined || registry === null || typeof registry.list !== 'function') {
+                  lastSeen = 'registry-unavailable';
+                  return false;
+                }
                 try {
                   const rows = await registry.list();
-                  return Array.isArray(rows) && rows.length > 0;
-                } catch {
+                  if (!Array.isArray(rows) || rows.length === 0) {
+                    lastSeen = 'rows-empty';
+                    return false;
+                  }
+                  if (expected === undefined) {
+                    lastSeen = 'rows=' + rows.map((row) => row && row.id).join(',');
+                    return true;
+                  }
+                  const row = rows.find((candidate) => candidate && candidate.id === expected);
+                  if (row === undefined) {
+                    lastSeen = 'rows=' + rows.map((candidate) => candidate && candidate.id).join(',') + ' expected-missing:' + expected;
+                    return false;
+                  }
+                  if (row.broken !== undefined && row.broken !== null) {
+                    lastSeen = expected + ' broken:' + String(row.broken);
+                    return false;
+                  }
+                  lastSeen = 'rows=' + rows.map((candidate) => candidate && candidate.id).join(',') + ' ' + expected + '-ok';
+                  return true;
+                } catch (error) {
+                  lastSeen = 'list-threw:' + String(error && error.message || error);
                   /* the registry is up but not answering yet */
                 }
                 return false;
@@ -2881,7 +3543,7 @@ export function apply(ctx, config) {
               const deadline = Date.now() + resolved.startupReadyTimeoutMs;
               for (;;) {
                 if (Date.now() >= deadline) {
-                  ctx.logger.info(`${NS}: 等预设注册表超时（${resolved.startupReadyTimeoutMs}ms），照常唤醒`);
+                  ctx.logger.info(`${NS}: 等预设${expected === undefined ? '注册表' : ` ${expected} `}超时（${resolved.startupReadyTimeoutMs}ms，最后看到 ${lastSeen}），照常唤醒`);
                   return false;
                 }
                 await sleep(resolved.startupReadyPollMs);
@@ -2918,7 +3580,8 @@ export function apply(ctx, config) {
           created.startup = { at: startedAt, ms: Date.now() - startedAt, done: true, ...summary };
           if (resolved.verbose || summary.resumed > 0) {
             ctx.logger.info(
-              `${NS}: 启动扫描完成（查看 ${summary.scanned} 个会话，判定中断 ${summary.resumed}，唤醒 ${summary.woken}）`,
+              `${NS}: 启动扫描完成（查看 ${summary.scanned} 个会话，判定中断 ${summary.resumed}，唤醒 ${summary.woken}`
+              + `${summary.deferred > 0 ? `，排队待唤醒 ${summary.deferred}` : ''}）`,
             );
           }
           // A wake that failed inside the scan has already asked `revive` for a
@@ -2932,6 +3595,12 @@ export function apply(ctx, config) {
             error: String(error?.message ?? error),
           };
           ctx.logger.info(`${NS}: 启动扫描失败：${error?.message ?? error}`);
+        } finally {
+          // Open the gate no matter how the scan ended: the profile is as mounted
+          // as it is going to get, and a closed gate would strand every episode
+          // (including the ones the scan deliberately deferred).
+          created.startupGateClosed = false;
+          created.pumpStartupQueue();
         }
       })();
       return () => {
@@ -2942,6 +3611,18 @@ export function apply(ctx, config) {
     ctx.logger.info(
       `${NS}: 续跑核心已挂载（自动续跑 ${resolved.autoResume ? '开' : '关'}，延时 ${resolved.resumeDelayMs}ms，上限 ${resolved.maxAutoResumes} 次，探测 ${resolved.probeUrls.length} 个目标）`,
     );
+  });
+
+  // ── model-facing trigger tools ──────────────────────────────────────────────
+  // `tools` is deferred like `agents`: a profile without a tool registry still
+  // mounts the panel and the pill, it simply has no trigger tools. The tools act
+  // for the calling agent's own session only; a call without a caller agent is
+  // refused instead of guessed at.
+  ctx.inject(['tools'], (scope) => {
+    registerTriggerTools(scope, triggers, {
+      env: process.env,
+      now: () => triggers.now(),
+    });
   });
 
   ctx.logger.info(`${NS}: 已挂载（HTTP 路由 ${ROUTE_BASE} 已注册）`);

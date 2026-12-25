@@ -396,11 +396,77 @@ check('the host reaches createUserMessage lazily and has a local fallback', () =
 check('every host route the client calls exists', () => {
   const client = read('client.js');
   const src = read('index.js');
-  const called = [...client.matchAll(/api\/dsh-continue-guard\/([a-z]+)/g)].map((m) => m[1]);
+  // CamelCase route names (e.g. restartApp, triggersCreate) must be matched whole,
+  // otherwise 'restartApp' matches as 'restart' and the gate looks for a route that
+  // does not exist.
+  const called = [...client.matchAll(/api\/dsh-continue-guard\/([a-zA-Z]+)/g)].map((m) => m[1]);
   const unique = [...new Set(called)];
   const missing = unique.filter((name) => !new RegExp(`async ${name}\\(`).test(src));
   if (missing.length > 0) throw new Error(`client calls routes the host lacks: ${missing.join(', ')}`);
   return unique.join(', ');
+});
+
+console.log('\n== session-bound auto triggers ==');
+
+check('the trigger tools are registered through the deferred tools inject', () => {
+  const src = code(read('index.js'));
+  if (!/ctx\.inject\(\['tools'\]/.test(src)) throw new Error('no deferred tools inject');
+  for (const name of ['continue_trigger_create', 'continue_trigger_cancel', 'continue_trigger_list']) {
+    if (!src.includes(`name: '${name}'`)) throw new Error('missing tool definition ' + name);
+  }
+  return '3 tools';
+});
+
+check('trigger tools never read a session id from arguments', () => {
+  const src = read('index.js');
+  const start = src.indexOf('export function buildTriggerTools');
+  const end = src.indexOf('function registerTriggerTools', start);
+  const seg = src.slice(start, end);
+  if (!seg.includes('exec?.agent?.session')) throw new Error('session id is not taken from exec.agent');
+  if (/args\?\.sessionId|args\.sessionId/.test(seg)) throw new Error('a trigger tool accepts sessionId from model arguments');
+  return 'caller session only';
+});
+
+check('trigger delivery reuses the plugin source attribution, never user', () => {
+  const src = code(read('index.js'));
+  const i = src.indexOf('const triggers = new TriggerManager');
+  const j = src.indexOf('});', i);
+  const seg = src.slice(i, j);
+  if (!seg.includes('buildResumeMessage')) throw new Error('trigger delivery does not use the plugin-sourced message builder');
+  if (!seg.includes('withoutInitiator')) throw new Error('trigger delivery bypasses the initiator boundary');
+  return 'plugin:dsh-continue-guard';
+});
+
+{
+  const triggers = await import('../lib/triggers.js');
+  const storePath = triggers.triggersFile({ DSH_HOME: '/x' }).replace(/\\/g, '/');
+  check('trigger store lives under the plugin storage directory', () => {
+    if (!storePath.endsWith('storages/dsh-continue-guard/triggers.json')) throw new Error('unexpected store path: ' + storePath);
+    return 'triggers.json';
+  });
+}
+
+check('the client trigger pill addresses only existing routes', () => {
+  const client = read('client.js');
+  const paths = [...client.matchAll(/'api\/dsh-continue-guard\/([a-zA-Z]+)'/g)].map((m) => m[1]);
+  for (const name of ['triggers', 'triggersCreate', 'triggersCancel']) {
+    if (!paths.includes(name)) throw new Error('client never calls ' + name);
+  }
+  if (!client.includes("'conversation.composer.dock'")) throw new Error('trigger pill not on the composer dock');
+  return 'triggers routes';
+});
+
+check('restart routes and detached helper module exist and are wired', () => {
+  const src = code(read('index.js'));
+  const client = read('client.js');
+  for (const name of ['restartStatus', 'restartApp']) {
+    if (!new RegExp(`async ${name}\\(`).test(src)) throw new Error('host missing route ' + name);
+  }
+  if (!src.includes('restartDesktopApp')) throw new Error('host does not spawn the relaunch helper');
+  if (!existsSync(join(ROOT, 'lib/restart.js'))) throw new Error('lib/restart.js missing');
+  if (!client.includes('restartApp') || !client.includes('restartStatus')) throw new Error('client missing restart endpoints');
+  if (!client.includes('confirm: true')) throw new Error('client does not send confirm: true');
+  return 'restart wired';
 });
 
 console.log(`\n${failures === 0 ? 'All' : `${failures} of`} ${checks} bundle checks ${failures === 0 ? 'passed' : 'FAILED'}.\n`);
